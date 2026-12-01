@@ -56,7 +56,7 @@ interface Product {
     is_featured: boolean;
     stock_quantity: number | null;
     retail_price: number | string | null;
-    category: Category;
+    category: Category | null;
     product_type: ProductType | null;
 }
 
@@ -729,7 +729,7 @@ const featuredOff =
                                     <span v-if="product.article">{{ product.article }}</span>
                                 </p>
                                 <p class="mt-1 text-xs text-muted-foreground">
-                                    {{ product.category.name }}
+                                    {{ product.category?.name ?? '—' }}
                                     <span v-if="product.product_type"> / {{ product.product_type.name }}</span>
                                 </p>
                             </div>
@@ -873,7 +873,7 @@ const featuredOff =
                                         </div>
 
                                         <div class="mt-1 text-xs text-muted-foreground lg:hidden">
-                                            {{ product.category.name }}
+                                            {{ product.category?.name ?? '—' }}
                                             <span v-if="product.product_type"> / {{ product.product_type.name }}</span>
                                         </div>
                                     </div>
@@ -882,7 +882,7 @@ const featuredOff =
 
                             <!-- Категория + тип -->
                             <td class="hidden px-4 py-3 lg:table-cell">
-                                <div class="font-medium">{{ product.category.name }}</div>
+                                <div class="font-medium">{{ product.category?.name ?? '—' }}</div>
                                 <div class="text-xs text-muted-foreground">
                                     {{ product.product_type?.name ?? '—' }}
                                 </div>
