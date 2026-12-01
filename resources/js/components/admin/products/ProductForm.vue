@@ -486,7 +486,6 @@ const hasErrors = computed(() => Object.keys(form.errors).length > 0);
                 <StockField
                     label="Категория"
                     for-id="category"
-                    required
                     :error="form.errors.category_id"
                 >
                     <select

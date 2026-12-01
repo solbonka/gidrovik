@@ -20,7 +20,7 @@ class UpdateProductRequest extends FormRequest
 
         return [
             'category_id' => [
-                'required',
+                'nullable',
                 'integer',
                 'exists:categories,id',
             ],

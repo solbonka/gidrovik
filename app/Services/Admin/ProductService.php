@@ -60,7 +60,7 @@ class ProductService
     {
         return DB::transaction(function () use ($product, $data): Product {
             $updateData = [
-                'category_id' => $data['category_id'],
+                'category_id' => $data['category_id'] ?? null,
                 'product_type_id' => $data['product_type_id'] ?? null,
                 'name' => $data['name'],
                 'code' => $data['code'],
