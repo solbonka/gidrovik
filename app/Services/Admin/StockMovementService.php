@@ -35,9 +35,10 @@ class StockMovementService
         ?string $comment,
         ?int $userId,
     ): StockMovement {
-        $product = Product::query()->find($productId);
+        $stockMode = Product::query()->whereKey($productId)->value('stock_mode');
 
-        if ($product?->usesLengthStock()) {
+        if ($stockMode === 'length') {
+            $product = Product::query()->whereKey($productId)->firstOrFail();
             $quantity = $this->normalizeQuantity(
                 $quantity,
                 $product->unit,
@@ -309,7 +310,7 @@ class StockMovementService
         ?string $comment,
         ?int $userId,
     ): StockMovement {
-        $product = Product::query()->findOrFail($productId);
+        $product = Product::query()->whereKey($productId)->lockForUpdate()->firstOrFail();
 
         if ($product->usesLengthStock()) {
             return $this->productSegmentService->returnSingle(

@@ -7,7 +7,6 @@ use App\Http\Requests\Admin\StoreRackRequest;
 use App\Http\Requests\Admin\UpdateRackRequest;
 use App\Models\Category;
 use App\Models\Location;
-use App\Models\Product;
 use App\Models\Rack;
 use App\Models\StockMovement;
 use App\Models\Warehouse;
@@ -48,20 +47,17 @@ class RackController extends Controller
 
         $racks = $query->get();
 
-        // Get all location IDs for batch query
-        $locationIds = $racks->pluck('locations.*.id')->flatten()->filter();
-
-        // Batch load stock quantities
+        // Batch load stock quantities for all locations
+        $locationIds = $racks->pluck('locations.*.id')->flatten()->filter()->unique()->all();
         $locationQuantities = [];
-        if ($locationIds->isNotEmpty()) {
+        if (! empty($locationIds)) {
             $locationQuantities = DB::table('product_location')
                 ->select('location_id', DB::raw('SUM(quantity) as total'))
                 ->whereIn('location_id', $locationIds)
                 ->groupBy('location_id')
                 ->pluck('total', 'location_id')
-                ->map(function ($value) {
-                    return rtrim(rtrim(bcadd((string) $value, '0', 3), '0'), '.');
-                });
+                ->map(fn ($value) => rtrim(rtrim(bcadd((string) $value, '0', 3), '0'), '.'))
+                ->all();
         }
 
         $racks = $racks->map(function ($rack) use ($locationQuantities) {
@@ -91,29 +87,6 @@ class RackController extends Controller
             ->orderBy('name')
             ->get(['id', 'name']);
 
-        // Get all products for operations
-        $allProducts = Product::query()
-            ->where('is_active', true)
-            ->with(['characteristicValues.characteristic:id,name'])
-            ->orderBy('name')
-            ->get(['id', 'name', 'code', 'article', 'unit', 'category_id', 'stock_mode'])
-            ->map(function ($product) {
-                $characteristics = $product->characteristicValues->map(function ($cv) {
-                    return $cv->characteristic->name.': '.$cv->value;
-                })->implode(', ');
-
-                return [
-                    'id' => $product->id,
-                    'name' => $product->name,
-                    'code' => $product->code,
-                    'article' => $product->article,
-                    'unit' => $product->unit,
-                    'characteristics' => $characteristics,
-                    'category_id' => $product->category_id,
-                    'stock_mode' => $product->stock_mode?->value ?? $product->stock_mode,
-                ];
-            });
-
         // Get all locations for transfer operations
         $allLocations = Location::query()
             ->with('rack:id,code,name')
@@ -137,7 +110,6 @@ class RackController extends Controller
 
         return Inertia::render('admin/racks/Index', [
             'racks' => $racks,
-            'allProducts' => $allProducts,
             'allLocations' => $allLocations,
             'categories' => $categories,
             'warehouses' => $warehouses,
