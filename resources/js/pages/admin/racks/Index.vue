@@ -341,8 +341,8 @@ const localOperationProducts = computed(() => {
         unit: product.unit || 'шт.',
         stock_mode: product.stock_mode,
         segments: product.segments,
-    })),
-);
+    }));
+});
 
 const locationQuantity = (location: Location): number => {
     const quantity = Number(location.stock_quantity ?? 0);
