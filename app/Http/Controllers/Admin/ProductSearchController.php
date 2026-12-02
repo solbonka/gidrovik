@@ -11,8 +11,6 @@ class ProductSearchController extends Controller
 {
     public function __invoke(Request $request): JsonResponse
     {
-        $t0 = microtime(true);
-
         $ids = collect($request->input('ids', []))
             ->map(fn ($value) => (int) $value)
             ->filter()
@@ -32,7 +30,6 @@ class ProductSearchController extends Controller
             )))
             : [];
 
-        // Query 1: products
         $products = DB::table('products')
             ->where('is_active', true);
 
@@ -68,11 +65,8 @@ class ProductSearchController extends Controller
 
         $products = $products->get(['id', 'name', 'code', 'article', 'unit', 'stock_mode', 'minimum_stock', 'category_id']);
 
-        $t1 = microtime(true);
-
         $productIds = $products->pluck('id')->all();
 
-        // Batch load stock quantities
         $stockQuantities = [];
         if (! empty($productIds)) {
             $stockQuantities = DB::table('product_location')
@@ -84,9 +78,6 @@ class ProductSearchController extends Controller
                 ->all();
         }
 
-        $t2 = microtime(true);
-
-        // Batch load characteristics
         $characteristics = [];
         if (! empty($productIds)) {
             $rows = DB::table('product_characteristic_values')
@@ -100,34 +91,22 @@ class ProductSearchController extends Controller
             }
         }
 
-        $t3 = microtime(true);
-
-        $result = $products
-            ->map(fn ($product): array => [
-                'id' => $product->id,
-                'name' => $product->name,
-                'code' => $product->code,
-                'article' => $product->article,
-                'unit' => $product->unit,
+        $data = [];
+        foreach ($products as $product) {
+            $data[] = [
+                'id' => (int) $product->id,
+                'name' => (string) $product->name,
+                'code' => $product->code ?? null,
+                'article' => $product->article ?? null,
+                'unit' => $product->unit ?? null,
                 'stock_mode' => $product->stock_mode ?? 'quantity',
                 'minimum_stock' => $product->minimum_stock,
                 'stock_quantity' => $stockQuantities[$product->id] ?? 0,
                 'characteristics' => implode(', ', $characteristics[$product->id] ?? []),
                 'category_id' => $product->category_id,
-            ])
-            ->values();
+            ];
+        }
 
-        $t4 = microtime(true);
-
-        // Debug timing
-        \Log::info('search timing', [
-            'products_query' => round(($t1 - $t0) * 1000, 2) . 'ms',
-            'stock_query' => round(($t2 - $t1) * 1000, 2) . 'ms',
-            'char_query' => round(($t3 - $t2) * 1000, 2) . 'ms',
-            'map' => round(($t4 - $t3) * 1000, 2) . 'ms',
-            'total' => round(($t4 - $t0) * 1000, 2) . 'ms',
-        ]);
-
-        return response()->json($result->toArray());
+        return response()->json($data);
     }
 }
