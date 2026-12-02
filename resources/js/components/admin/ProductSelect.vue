@@ -115,6 +115,13 @@ const fetchRemote = async (
     try {
         const url = new URL(props.searchUrl, window.location.origin)
         for (const [key, value] of Object.entries(params)) {
+            // Skip non-numeric ids
+            if (key === 'ids' && !/^[0-9]+$/.test(value)) {
+                continue
+            }
+            if (key === 'ids[]' && !/^[0-9]+$/.test(value)) {
+                continue
+            }
             if (value !== '') {
                 url.searchParams.set(key, value)
             }
@@ -157,9 +164,17 @@ const scheduleRemoteFetch = (): void => {
     }
 
     fetchTimer = setTimeout(() => {
+        const q = debouncedSearchQuery.value.trim()
+        const catId = selectedCategoryId.value
+
+        // Don't pass empty params
+        if (!q && !catId) {
+            return
+        }
+
         fetchRemote({
-            q: debouncedSearchQuery.value.trim(),
-            category_id: selectedCategoryId.value,
+            q: q || '',
+            category_id: catId,
         })
     }, 250)
 }
