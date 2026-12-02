@@ -1,7 +1,6 @@
-
 <script setup lang="ts">
 import { ref, computed, watch, onBeforeUnmount } from 'vue'
-import { Search, Check } from '@lucide/vue'
+import { Search, Check, Loader2 } from '@lucide/vue'
 import {
     Select,
     SelectContent,
@@ -10,6 +9,7 @@ import {
     SelectValue,
 } from '@/components/ui/select'
 import type { AcceptableValue } from 'reka-ui';
+
 interface ProductOption {
     id: number
     name: string
@@ -18,6 +18,7 @@ interface ProductOption {
     unit?: string
     stock_quantity?: number
     minimum_stock?: number | null
+    stock_mode?: string
     characteristics?: string
     category_id?: number | string | null
     category?: {
@@ -32,16 +33,25 @@ interface CategoryOption {
 }
 
 interface Props {
-    products: ProductOption[]
+    products?: ProductOption[]
     categories?: CategoryOption[]
     modelValue: string
     showStockQuantity?: boolean
+    remote?: boolean
+    searchUrl?: string
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+    products: () => [],
+    categories: () => [],
+    showStockQuantity: false,
+    remote: false,
+    searchUrl: '/admin/products/search',
+})
 
 const emit = defineEmits<{
     'update:modelValue': [value: string]
+    'update:product': [value: ProductOption | null]
 }>()
 
 const searchQuery = ref('')
@@ -49,8 +59,13 @@ const debouncedSearchQuery = ref('')
 const selectedCategoryId = ref('')
 
 const open = ref(false)
+const remoteResults = ref<ProductOption[]>([])
+const knownProducts = ref<Record<number, ProductOption>>({})
+const remoteLoading = ref(false)
 
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
+let fetchTimer: ReturnType<typeof setTimeout> | null = null
+let fetchSeq = 0
 
 // Задержка поиска, чтобы не фильтровать при каждом нажатии клавиши
 watch(searchQuery, (newValue) => {
@@ -67,6 +82,9 @@ onBeforeUnmount(() => {
     if (debounceTimer !== null) {
         clearTimeout(debounceTimer)
     }
+    if (fetchTimer !== null) {
+        clearTimeout(fetchTimer)
+    }
 })
 
 // Сбрасываем категорию при полной очистке поискового запроса
@@ -75,6 +93,98 @@ watch(debouncedSearchQuery, (newValue) => {
         selectedCategoryId.value = ''
     }
 })
+
+const remember = (items: ProductOption[]): void => {
+    const next = { ...knownProducts.value }
+    for (const item of items) {
+        next[item.id] = item
+    }
+    knownProducts.value = next
+}
+
+const fetchRemote = async (
+    params: Record<string, string>,
+    fillResults = true,
+): Promise<void> => {
+    const seq = ++fetchSeq
+    remoteLoading.value = true
+
+    try {
+        const url = new URL(props.searchUrl, window.location.origin)
+        for (const [key, value] of Object.entries(params)) {
+            if (value !== '') {
+                url.searchParams.set(key, value)
+            }
+        }
+
+        const response = await fetch(url.toString(), {
+            headers: { Accept: 'application/json' },
+        })
+
+        if (!response.ok) {
+            return
+        }
+
+        const data = await response.json()
+
+        if (seq !== fetchSeq) {
+            return
+        }
+
+        const products = Array.isArray(data) ? data : []
+
+        if (fillResults) {
+            remoteResults.value = products
+        }
+        remember(products)
+    } finally {
+        if (seq === fetchSeq) {
+            remoteLoading.value = false
+        }
+    }
+}
+
+const scheduleRemoteFetch = (): void => {
+    if (!props.remote) {
+        return
+    }
+
+    if (fetchTimer !== null) {
+        clearTimeout(fetchTimer)
+    }
+
+    fetchTimer = setTimeout(() => {
+        fetchRemote({
+            q: debouncedSearchQuery.value.trim(),
+            category_id: selectedCategoryId.value,
+        })
+    }, 250)
+}
+
+// Подгружаем товары при открытии списка и при смене поиска/категории
+watch([open, debouncedSearchQuery, selectedCategoryId], () => {
+    if (props.remote && open.value) {
+        scheduleRemoteFetch()
+    }
+})
+
+// Если выбран товар, которого ещё нет в кэше — догружаем по id
+watch(
+    () => props.modelValue,
+    (value) => {
+        if (!props.remote || !value) {
+            return
+        }
+
+        const id = Number(value)
+        if (!id || knownProducts.value[id]) {
+            return
+        }
+
+        fetchRemote({ ids: String(id) }, false)
+    },
+    { immediate: true },
+)
 
 // Определяем категорию товара: из category_id или из связи category.id
 const getProductCategoryId = (
@@ -85,9 +195,9 @@ const getProductCategoryId = (
     return categoryId == null ? null : String(categoryId)
 }
 
-// Фильтрация по категории и поисковому запросу
-const filteredProducts = computed(() => {
-    let result = props.products
+// Фильтрация по категории и поисковому запросу (локальный режим)
+const filteredLocalProducts = computed(() => {
+    let result = props.products ?? []
 
     if (selectedCategoryId.value !== '') {
         result = result.filter((product) => {
@@ -129,10 +239,31 @@ const filteredProducts = computed(() => {
     return result.slice(0, 100)
 })
 
-const selectedProduct = computed(() =>
-    props.products.find(
-        (product) => String(product.id) === String(props.modelValue),
-    ),
+const filteredProducts = computed(() =>
+    props.remote ? remoteResults.value : filteredLocalProducts.value,
+)
+
+const selectedProduct = computed<ProductOption | null>(() => {
+    if (props.remote) {
+        const id = Number(props.modelValue)
+
+        return id ? (knownProducts.value[id] ?? null) : null
+    }
+
+    return (
+        (props.products ?? []).find(
+            (product) => String(product.id) === String(props.modelValue),
+        ) ?? null
+    )
+})
+
+// Сообщаем родителю выбранный товар (нужен для unit/stock_mode и т.п.)
+watch(
+    selectedProduct,
+    (product) => {
+        emit('update:product', product)
+    },
+    { immediate: true },
 )
 
 const formatQuantity = (quantity: number | undefined): string => {
@@ -269,8 +400,13 @@ const handleSelect = (value: AcceptableValue): void => {
                     />
                 </div>
 
-                <div class="mt-2 text-xs text-muted-foreground">
-                    Найдено товаров: {{ filteredProducts.length }}
+                <div class="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
+                    <Loader2
+                        v-if="remote && remoteLoading"
+                        :size="12"
+                        class="animate-spin"
+                    />
+                    <span>Найдено товаров: {{ filteredProducts.length }}</span>
                 </div>
             </div>
 
@@ -333,7 +469,7 @@ const handleSelect = (value: AcceptableValue): void => {
                 </SelectItem>
 
                 <div
-                    v-if="filteredProducts.length === 0"
+                    v-if="filteredProducts.length === 0 && !(remote && remoteLoading)"
                     class="px-3 py-8 text-center"
                 >
                     <Search
