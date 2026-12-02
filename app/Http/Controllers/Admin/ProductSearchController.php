@@ -121,12 +121,12 @@ class ProductSearchController extends Controller
 
         // Debug timing
         \Log::info('search timing', [
-        //     'products_query' => round(($t1 - $t0) * 1000, 2) . 'ms',
-        //     'stock_query' => round(($t2 - $t1) * 1000, 2) . 'ms',
-        //     'char_query' => round(($t3 - $t2) * 1000, 2) . 'ms',
-        //     'map' => round(($t4 - $t3) * 1000, 2) . 'ms',
-        //     'total' => round(($t4 - $t0) * 1000, 2) . 'ms',
-        // ]);
+            'products_query' => round(($t1 - $t0) * 1000, 2) . 'ms',
+            'stock_query' => round(($t2 - $t1) * 1000, 2) . 'ms',
+            'char_query' => round(($t3 - $t2) * 1000, 2) . 'ms',
+            'map' => round(($t4 - $t3) * 1000, 2) . 'ms',
+            'total' => round(($t4 - $t0) * 1000, 2) . 'ms',
+        ]);
 
         return response()->json($result);
     }
