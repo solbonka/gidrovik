@@ -331,8 +331,9 @@ const isCatalogOperation = computed(() => {
     return operation === 'receipt' || operation === 'return';
 });
 
-const localOperationProducts = computed(() =>
-    (locationModal.value.products ?? []).map((product) => ({
+const localOperationProducts = computed(() => {
+    const products = locationModal.value?.products ?? [];
+    return (Array.isArray(products) ? products : []).map((product) => ({
         id: product.id,
         name: product.name,
         code: product.code,
