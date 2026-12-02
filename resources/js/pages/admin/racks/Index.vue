@@ -106,7 +106,6 @@ interface ProductDetails {
 
 interface Props {
     racks: Rack[];
-    allProducts: Product[];
     allLocations: {
         id: number;
         code: string;
@@ -215,12 +214,15 @@ const inventoryRows = ref<
     }>
 >([]);
 
+const catalogProduct = ref<Product | null>(null);
+
 const selectedProduct = computed(() => {
     const id = Number(operationForm.value.product_id);
     if (!id) return null;
 
-    const fromCatalog = props.allProducts.find((p) => p.id === id);
-    if (fromCatalog) return fromCatalog;
+    if (catalogProduct.value && catalogProduct.value.id === id) {
+        return catalogProduct.value;
+    }
 
     const inCell = locationModal.value.products.find((p) => p.id === id);
     return inCell ?? null;
@@ -322,22 +324,15 @@ const currentOperation = computed(
         ) ?? null,
 );
 
-const productsForSelect = computed(() =>
-    props.allProducts.map((product) => ({
-        id: product.id,
-        name: product.name,
-        code: product.code,
-        article: product.article,
-        unit: product.unit,
-        characteristics: product.characteristics,
-        category_id: product.category_id ?? product.category?.id ?? null,
-        category: product.category ?? null,
-        stock_mode: product.stock_mode,
-    })),
-);
+// receipt/return — весь каталог через API; остальные операции — только товары ячейки
+const isCatalogOperation = computed(() => {
+    const operation = locationModal.value.operation;
 
-const locationProductsForSelect = computed(() =>
-    locationModal.value.products.map((product) => ({
+    return operation === 'receipt' || operation === 'return';
+});
+
+const localOperationProducts = computed(() =>
+    (locationModal.value.products ?? []).map((product) => ({
         id: product.id,
         name: product.name,
         code: product.code,
@@ -347,16 +342,6 @@ const locationProductsForSelect = computed(() =>
         segments: product.segments,
     })),
 );
-
-const operationProducts = computed(() => {
-    const operation = locationModal.value.operation;
-
-    if (operation === 'receipt' || operation === 'return') {
-        return productsForSelect.value;
-    }
-
-    return locationProductsForSelect.value;
-});
 
 const locationQuantity = (location: Location): number => {
     const quantity = Number(location.stock_quantity ?? 0);
@@ -1149,13 +1134,15 @@ const closeProductDetails = (): void => {
 
                         <ProductSelect
                             :key="locationModal.operation ?? undefined"
-                            :products="operationProducts"
+                            :remote="isCatalogOperation"
+                            :products="localOperationProducts"
                             :categories="categories ?? []"
                             :model-value="operationForm.product_id"
                             @update:model-value="
                                 operationForm.product_id =
                                     $event !== null ? String($event) : ''
                             "
+                            @update:product="catalogProduct = $event"
                         />
                     </div>
 
