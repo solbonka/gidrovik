@@ -16,20 +16,20 @@ return new class extends Migration
         DB::statement('CREATE EXTENSION IF NOT EXISTS pg_trgm');
 
         Schema::table('products', function (Blueprint $table) {
-            // GIN trigram indexes for LIKE '%...%' searches
-            $table->index('name')->useRaw('gin(name gin_trgm_ops)');
-            $table->index('code')->useRaw('gin(code gin_trgm_ops)');
-            $table->index('article')->useRaw('gin(article gin_trgm_ops)');
+            // GIN trigram indexes for LIKE '%...%' searches (unique names to avoid conflict with existing B-tree)
+            $table->index('name')->useRaw('gin("products_name_trgm" gin_trgm_ops)');
+            $table->index('code')->useRaw('gin("products_code_trgm" gin_trgm_ops)');
+            $table->index('article')->useRaw('gin("products_article_trgm" gin_trgm_ops)');
         });
 
         Schema::table('product_characteristic_values', function (Blueprint $table) {
             // GIN trigram index on characteristic values for search
-            $table->index('value')->useRaw('gin(value gin_trgm_ops)');
+            $table->index('value')->useRaw('gin("pcv_value_trgm" gin_trgm_ops)');
         });
 
         Schema::table('characteristics', function (Blueprint $table) {
             // Index for characteristic name search
-            $table->index('name')->useRaw('gin(name gin_trgm_ops)');
+            $table->index('name')->useRaw('gin("characteristics_name_trgm" gin_trgm_ops)');
         });
 
         // Additional indexes for racks/search performance
@@ -50,17 +50,17 @@ return new class extends Migration
     public function down(): void
     {
         Schema::table('products', function (Blueprint $table) {
-            $table->dropIndex(['name']);
-            $table->dropIndex(['code']);
-            $table->dropIndex(['article']);
+            $table->dropIndex(['products_name_trgm']);
+            $table->dropIndex(['products_code_trgm']);
+            $table->dropIndex(['products_article_trgm']);
         });
 
         Schema::table('product_characteristic_values', function (Blueprint $table) {
-            $table->dropIndex(['value']);
+            $table->dropIndex(['pcv_value_trgm']);
         });
 
         Schema::table('characteristics', function (Blueprint $table) {
-            $table->dropIndex(['name']);
+            $table->dropIndex(['characteristics_name_trgm']);
         });
 
         Schema::table('locations', function (Blueprint $table) {
