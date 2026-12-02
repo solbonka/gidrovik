@@ -180,7 +180,7 @@ watch(
         }
 
         const id = Number(value)
-        if (!id || knownProducts.value[id]) {
+        if (!Number.isFinite(id) || id <= 0 || knownProducts.value[id]) {
             return
         }
 
