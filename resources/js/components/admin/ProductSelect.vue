@@ -49,6 +49,9 @@ const props = withDefaults(defineProps<Props>(), {
     searchUrl: '/admin/products/search',
 })
 
+// Guard: ensure categories is always an array
+const safeCategories = computed(() => Array.isArray(props.categories) ? props.categories : [])
+
 const emit = defineEmits<{
     'update:modelValue': [value: string]
     'update:product': [value: ProductOption | null]
@@ -354,7 +357,7 @@ const handleSelect = (value: AcceptableValue): void => {
             <div class="border-b p-3">
                 <!-- Фильтр по категориям -->
                 <div
-                    v-if="categories && categories.length > 0"
+                    v-if="safeCategories.length > 0"
                     class="mb-2"
                 >
                     <label
@@ -373,7 +376,7 @@ const handleSelect = (value: AcceptableValue): void => {
                         <option value="">Все категории</option>
 
                         <option
-                            v-for="category in categories"
+                            v-for="category in safeCategories"
                             :key="category.id"
                             :value="String(category.id)"
                         >
