@@ -3,7 +3,6 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
-use App\Models\Product;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -32,14 +31,13 @@ class ProductSearchController extends Controller
             )))
             : [];
 
-        $productsQuery = Product::query()
-            ->where('is_active', true)
-            ->with(['characteristicValues.characteristic:id,name']);
+        // Use DB query for performance (avoids N+1 eager loading)
+        $productsQuery = DB::table('products')
+            ->where('is_active', true);
 
         if ($ids !== []) {
             $productsQuery->whereIn('id', $ids);
         } elseif (! empty($searchWords)) {
-            // Use ILIKE for GIN trigram index compatibility
             foreach ($searchWords as $word) {
                 $like = '%'.mb_strtolower($word).'%';
                 $productsQuery->where(function ($q) use ($like): void {
@@ -80,6 +78,7 @@ class ProductSearchController extends Controller
 
         $productIds = $products->pluck('id')->all();
 
+        // Batch load stock quantities
         $stockQuantities = [];
         if (! empty($productIds)) {
             $stockQuantities = DB::table('product_location')
@@ -91,23 +90,32 @@ class ProductSearchController extends Controller
                 ->all();
         }
 
+        // Batch load characteristics
+        $characteristics = [];
+        if (! empty($productIds)) {
+            $rows = DB::table('product_characteristic_values')
+                ->join('characteristics', 'characteristics.id', '=', 'product_characteristic_values.characteristic_id')
+                ->select('product_id', 'characteristics.name as characteristic_name', 'product_characteristic_values.value')
+                ->whereIn('product_characteristic_values.product_id', $productIds)
+                ->get();
+
+            foreach ($rows as $row) {
+                $characteristics[$row->product_id][] = $row->characteristic_name.': '.$row->value;
+            }
+        }
+
         return response()->json(
             $products
-                ->map(fn (Product $product): array => [
+                ->map(fn ($product): array => [
                     'id' => $product->id,
                     'name' => $product->name,
                     'code' => $product->code,
                     'article' => $product->article,
                     'unit' => $product->unit,
-                    'stock_mode' => $product->stock_mode?->value ?? 'quantity',
+                    'stock_mode' => $product->stock_mode ?? 'quantity',
                     'minimum_stock' => $product->minimum_stock,
                     'stock_quantity' => $stockQuantities[$product->id] ?? 0,
-                    'characteristics' => $product->characteristicValues
-                        ->map(fn ($cv) => $cv->characteristic
-                            ? $cv->characteristic->name.': '.$cv->value
-                            : null)
-                        ->filter()
-                        ->implode(', '),
+                    'characteristics' => implode(', ', $characteristics[$product->id] ?? []),
                     'category_id' => $product->category_id,
                 ])
                 ->values(),
