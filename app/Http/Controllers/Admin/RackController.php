@@ -7,6 +7,7 @@ use App\Http\Requests\Admin\StoreRackRequest;
 use App\Http\Requests\Admin\UpdateRackRequest;
 use App\Models\Category;
 use App\Models\Location;
+use App\Models\Product;
 use App\Models\Rack;
 use App\Models\StockMovement;
 use App\Models\Warehouse;
@@ -108,8 +109,25 @@ class RackController extends Controller
             ? Warehouse::query()->find($warehouseId, ['id', 'name'])
             : null;
 
+        // Get all products for stock operations
+        $allProducts = Product::query()
+            ->where('is_active', true)
+            ->with('category:id,name')
+            ->orderBy('name')
+            ->get([
+                'id',
+                'name',
+                'code',
+                'article',
+                'unit',
+                'stock_mode',
+                'minimum_stock',
+                'category_id',
+            ]);
+
         return Inertia::render('admin/racks/Index', [
             'racks' => $racks,
+            'allProducts' => $allProducts,
             'allLocations' => $allLocations,
             'categories' => $categories,
             'warehouses' => $warehouses,
