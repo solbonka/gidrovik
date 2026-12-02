@@ -128,6 +128,6 @@ class ProductSearchController extends Controller
             'total' => round(($t4 - $t0) * 1000, 2) . 'ms',
         ]);
 
-        return response()->json($result);
+        return response()->json($result->toArray());
     }
 }
