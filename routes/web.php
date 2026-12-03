@@ -13,9 +13,11 @@ use App\Http\Controllers\Admin\OrderController as AdminOrderController;
 use App\Http\Controllers\Admin\ProductController;
 use App\Http\Controllers\Admin\ProductCreateController;
 use App\Http\Controllers\Admin\ProductImageController;
+use App\Http\Controllers\Admin\ProductSearchController;
 use App\Http\Controllers\Admin\ProductSegmentController;
 use App\Http\Controllers\Admin\ProductTypeController;
 use App\Http\Controllers\Admin\RackController;
+use App\Http\Controllers\Admin\SegmentReportController;
 use App\Http\Controllers\Admin\StandardController;
 use App\Http\Controllers\Admin\StockBalanceController;
 use App\Http\Controllers\Admin\StockInventoryController;
@@ -26,6 +28,7 @@ use App\Http\Controllers\Admin\StockReturnController;
 use App\Http\Controllers\Admin\StockTransferController;
 use App\Http\Controllers\Admin\StockWriteOffController;
 use App\Http\Controllers\Admin\ThreadController;
+use App\Http\Controllers\Admin\UncategorizedProductsController;
 use App\Http\Controllers\Admin\UserController;
 use App\Http\Controllers\Admin\WarehouseController;
 use Illuminate\Support\Facades\Route;
@@ -158,6 +161,16 @@ Route::middleware(['auth', 'verified', 'employee'])
                 'store',
             ])->name('products.store');
 
+            Route::get('/products/uncategorized', [
+                UncategorizedProductsController::class,
+                'index',
+            ])->name('products.uncategorized');
+
+            Route::post('/products/assign-category', [
+                UncategorizedProductsController::class,
+                'assignCategory',
+            ])->name('products.assign-category');
+
             Route::get('/products/{product}/edit', [
                 ProductController::class,
                 'edit',
@@ -223,6 +236,9 @@ Route::middleware(['auth', 'verified', 'employee'])
                 ProductController::class,
                 'index',
             ])->name('products.index');
+
+            Route::get('/products/search', ProductSearchController::class)
+                ->name('products.search');
 
             Route::get('/products/{product}', [
                 ProductController::class,
@@ -328,7 +344,7 @@ Route::middleware(['auth', 'verified', 'employee'])
             ])->name('products.segments.correct');
 
             Route::get('/stock/segments', [
-                \App\Http\Controllers\Admin\SegmentReportController::class,
+                SegmentReportController::class,
                 'index',
             ])->name('stock.segments.index');
         });

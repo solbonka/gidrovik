@@ -57,7 +57,6 @@ interface ReceiptItem {
 }
 
 interface Props {
-    products: ProductOption[];
     locations: LocationOption[];
     categories?: {
         id: number;
@@ -80,9 +79,16 @@ const newItem = (locationId = ''): ReceiptItem => ({
 
 const items = ref<ReceiptItem[]>([newItem()]);
 
+const productCache = ref<Record<number, ProductOption>>({});
+
+const cacheProduct = (product: ProductOption | null): void => {
+    if (product) {
+        productCache.value[product.id] = product;
+    }
+};
+
 const unitFor = (productId: string): string | null =>
-    props.products.find((product) => String(product.id) === productId)?.unit ??
-    null;
+    productCache.value[Number(productId)]?.unit ?? null;
 
 // Новая позиция по умолчанию берёт ячейку предыдущей
 const addItem = (): void => {
@@ -213,7 +219,7 @@ const submit = (): void => {
                                     :error="errorFor(index, 'product_id')"
                                 >
                                     <ProductSelect
-                                        :products="products"
+                                        remote
                                         :categories="categories"
                                         :model-value="item.product_id"
                                         :show-stock-quantity="true"
@@ -223,6 +229,7 @@ const submit = (): void => {
                                                     ? String($event)
                                                     : ''
                                         "
+                                        @update:product="cacheProduct"
                                     />
                                 </StockField>
                             </div>

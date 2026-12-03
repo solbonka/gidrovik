@@ -7,7 +7,6 @@ use App\Http\Requests\Admin\StoreStockReceiptBatchRequest;
 use App\Http\Requests\Admin\StoreStockReceiptRequest;
 use App\Models\Category;
 use App\Models\Location;
-use App\Models\Product;
 use App\Services\Admin\StockMovementService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Support\Facades\DB;
@@ -22,55 +21,6 @@ class StockReceiptController extends Controller
             ->where('is_active', true)
             ->orderBy('name')
             ->get(['id', 'name']);
-
-        $products = Product::query()
-            ->where('is_active', true)
-            ->with(['characteristicValues.characteristic:id,name'])
-            ->orderBy('name')
-            ->get([
-                'id',
-                'name',
-                'code',
-                'article',
-                'unit',
-                'stock_mode',
-                'minimum_stock',
-                'category_id',
-            ]);
-
-        $stockQuantities = DB::table('product_location')
-            ->select('product_id', DB::raw('SUM(quantity) as total_quantity'))
-            ->where('quantity', '>', 0)
-            ->groupBy('product_id')
-            ->pluck('total_quantity', 'product_id');
-
-        $products = $products->map(function (Product $product) use ($stockQuantities): array {
-            $characteristics = $product->characteristicValues
-                ->map(function ($cv): ?string {
-                    if (! $cv->characteristic) {
-                        return null;
-                    }
-
-                    return $cv->characteristic->name.': '.$cv->value;
-                })
-                ->filter()
-                ->implode(', ');
-
-            // Временная диагностика передачи категории.
-
-            return [
-                'id' => $product->id,
-                'name' => $product->name,
-                'code' => $product->code,
-                'article' => $product->article,
-                'unit' => $product->unit,
-                'stock_mode' => $product->stock_mode?->value ?? 'quantity',
-                'minimum_stock' => $product->minimum_stock,
-                'stock_quantity' => $stockQuantities->get($product->id, 0),
-                'characteristics' => $characteristics,
-                'category_id' => $product->category_id,
-            ];
-        });
 
         $locations = Location::query()
             ->with('rack:id,code,name')
@@ -93,7 +43,6 @@ class StockReceiptController extends Controller
             });
 
         return Inertia::render('admin/stock/Receipt', [
-            'products' => $products,
             'locations' => $locations,
             'categories' => $categories,
         ]);

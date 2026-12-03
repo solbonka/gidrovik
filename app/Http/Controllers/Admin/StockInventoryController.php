@@ -6,7 +6,6 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\Admin\StoreStockInventoryRequest;
 use App\Models\Category;
 use App\Models\Location;
-use App\Models\Product;
 use App\Services\Admin\StockMovementService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -28,27 +27,6 @@ class StockInventoryController extends Controller
             ->orderBy('name')
             ->get(['id', 'name']);
 
-        $products = Product::query()
-            ->where('is_active', true)
-            ->with(['characteristicValues.characteristic:id,name'])
-            ->orderBy('name')
-            ->get(['id', 'name', 'code', 'article', 'category_id']);
-
-        $products = $products->map(function (Product $product) {
-            $characteristics = $product->characteristicValues->map(function ($cv) {
-                return $cv->characteristic->name.': '.$cv->value;
-            })->implode(', ');
-
-            return [
-                'id' => $product->id,
-                'name' => $product->name,
-                'code' => $product->code,
-                'article' => $product->article,
-                'characteristics' => $characteristics,
-                'category_id' => $product->category_id,
-            ];
-        });
-
         $locations = Location::query()
             ->with('rack:id,code,name')
             ->orderBy('rack_id')
@@ -66,7 +44,6 @@ class StockInventoryController extends Controller
             ]);
 
         return Inertia::render('admin/stock/Inventory', [
-            'products' => $products,
             'locations' => $locations,
             'categories' => $categories,
             'current_quantity' => null,

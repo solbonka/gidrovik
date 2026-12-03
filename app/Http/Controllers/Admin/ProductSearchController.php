@@ -13,7 +13,7 @@ class ProductSearchController extends Controller
     {
         $ids = collect($request->input('ids', []))
             ->map(fn ($value) => (int) $value)
-            ->filter()
+            ->filter(fn ($id) => $id > 0)
             ->unique()
             ->take(100)
             ->values()

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Head, Link, useForm } from '@inertiajs/vue3';
-import { computed, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { ArrowLeftRight, ArrowRight, Info, LoaderCircle } from '@lucide/vue';
 import AdminLayout from '@/layouts/AdminLayout.vue';
 import ProductSelect from '@/components/admin/ProductSelect.vue';
@@ -40,7 +40,6 @@ interface LocationOption {
 }
 
 interface Props {
-    products: ProductOption[];
     locations: LocationOption[];
     categories?: {
         id: number;
@@ -58,9 +57,7 @@ const form = useForm({
     comment: '',
 });
 
-const selectedProduct = computed(() =>
-    props.products.find((product) => String(product.id) === form.product_id),
-);
+const selectedProduct = ref<ProductOption | null>(null);
 
 const locationText = (id: string): string | null => {
     const location = props.locations.find(
@@ -141,7 +138,7 @@ const submit = (): void => {
                         :error="form.errors.product_id"
                     >
                         <ProductSelect
-                            :products="products"
+                            remote
                             :categories="categories"
                             :model-value="form.product_id"
                             :show-stock-quantity="true"
@@ -149,6 +146,7 @@ const submit = (): void => {
                                 form.product_id =
                                     $event !== null ? String($event) : ''
                             "
+                            @update:product="selectedProduct = $event"
                         />
                     </StockField>
 
@@ -217,7 +215,6 @@ const submit = (): void => {
                         type="submit"
                         :disabled="
                             form.processing ||
-                            products.length === 0 ||
                             locations.length < 2 ||
                             sameLocation
                         "

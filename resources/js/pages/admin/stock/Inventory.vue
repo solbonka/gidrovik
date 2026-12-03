@@ -39,16 +39,6 @@ interface LocationOption {
 }
 
 interface Props {
-    products: ProductOption[];
-    locations: LocationOption[];
-    categories?: {
-        id: number;
-        name: string;
-    }[];
-}
-
-interface Props {
-    products: ProductOption[];
     locations: LocationOption[];
     categories?: {
         id: number;
@@ -75,9 +65,7 @@ const currentQuantity = ref<number | null>(props.current_quantity ?? null);
 const loadingQuantity = ref(false);
 const quantityError = ref('');
 
-const selectedProduct = computed(() =>
-    props.products.find((product) => String(product.id) === form.product_id),
-);
+const selectedProduct = ref<ProductOption | null>(null);
 
 const locationText = computed(() => {
     const location = props.locations.find(
@@ -239,13 +227,14 @@ const submit = (): void => {
                         :error="form.errors.product_id"
                     >
                         <ProductSelect
-                            :products="props.products"
+                            remote
                             :categories="categories"
                             :model-value="form.product_id"
                             @update:model-value="
                                 form.product_id =
                                     $event !== null ? String($event) : ''
                             "
+                            @update:product="selectedProduct = $event"
                         />
                     </StockField>
 
@@ -389,7 +378,6 @@ const submit = (): void => {
                             form.processing ||
                             loadingQuantity ||
                             currentQuantity === null ||
-                            props.products.length === 0 ||
                             props.locations.length === 0
                         "
                     >

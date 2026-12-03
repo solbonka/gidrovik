@@ -6,6 +6,7 @@ import {
     LayoutDashboard,
     Package,
     PackagePlus,
+    PackageSearch,
     Tags,
     Shapes,
     ListChecks,
@@ -127,6 +128,7 @@ const navigationGroups: NavigationGroup[] = [
         title: 'Каталог',
         items: [
             { name: 'Все товары', href: '/admin/products', icon: Package, permission: 'view' },
+            { name: 'Без категории', href: '/admin/products/uncategorized', icon: PackageSearch, permission: 'catalog.manage' },
             { name: 'Добавить товар', href: '/admin/products/create', icon: PackagePlus, permission: 'catalog.manage' },
             { name: 'Категории', href: '/admin/categories', icon: Tags, permission: 'catalog.manage' },
             { name: 'Типы товаров', href: '/admin/product-types', icon: Shapes, permission: 'catalog.manage' },

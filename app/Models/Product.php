@@ -58,6 +58,15 @@ class Product extends Model
         'min_sale_length_mm' => 'decimal:3',
     ];
 
+    public function resolveRouteBinding($value, $field = null)
+    {
+        if ($field === null && ! preg_match('/^\d+$/', (string) $value)) {
+            return null;
+        }
+
+        return parent::resolveRouteBinding($value, $field);
+    }
+
     public function category(): BelongsTo
     {
         return $this->belongsTo(Category::class);
