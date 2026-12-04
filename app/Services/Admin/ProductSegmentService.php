@@ -826,6 +826,171 @@ class ProductSegmentService
     }
 
     /**
+     * Списание длины с конкретного отрезка по внешнему документу
+     * (продажа/выпуск 1С). Логика реза и остатков — как в cutOrderItem,
+     * но без привязки к позиции заказа.
+     *
+     * @param  string  $lengthMm  Списываемая длина в мм
+     */
+    public function consumeForExternalSale(
+        Product $product,
+        ProductSegment $segment,
+        string $lengthMm,
+        string $comment,
+        ?int $userId,
+        ?\DateTimeInterface $soldAt = null,
+    ): void {
+        DB::transaction(function () use ($product, $segment, $lengthMm, $comment, $userId, $soldAt): void {
+            $segment = ProductSegment::query()
+                ->whereKey($segment->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (! $segment->status->countsInStock()) {
+                throw ValidationException::withMessages([
+                    'segment_id' => "Отрезок #{$segment->id} недоступен (статус: {$segment->status->label()}).",
+                ]);
+            }
+
+            $requiredMm = $this->normalizeLengthMm($lengthMm, 'length_mm');
+
+            if (bccomp((string) $segment->length_mm, $requiredMm, 3) < 0) {
+                throw ValidationException::withMessages([
+                    'length_mm' => "Отрезок #{$segment->id} короче списываемой длины ({$segment->length_mm} мм).",
+                ]);
+            }
+
+            $allowCutting = (bool) $product->allow_cutting;
+            $cutWidthMm = $allowCutting ? (string) ($product->cut_width_mm ?? '0') : '0';
+            $remainderMm = '0';
+            $wasteMm = '0';
+
+            if (! $allowCutting) {
+                if (bccomp((string) $segment->length_mm, $requiredMm, 3) !== 0) {
+                    throw ValidationException::withMessages([
+                        'segment_id' => "У товара отключена резка, а длина отрезка #{$segment->id} не совпадает со списываемой.",
+                    ]);
+                }
+            } else {
+                $minNeededMm = bcadd($requiredMm, $cutWidthMm, 3);
+
+                if (bccomp((string) $segment->length_mm, $minNeededMm, 3) < 0) {
+                    throw ValidationException::withMessages([
+                        'length_mm' => "Отрезок #{$segment->id} короче списываемой длины с учётом реза.",
+                    ]);
+                }
+
+                $minRemainderMm = (string) ($product->min_remainder_mm ?? '0');
+                $remainderRaw = bcsub((string) $segment->length_mm, $minNeededMm, 3);
+
+                $remainderMm = bccomp($remainderRaw, $minRemainderMm, 3) >= 0
+                    ? $remainderRaw
+                    : '0';
+
+                $wasteMm = bcsub(
+                    (string) $segment->length_mm,
+                    bcadd($requiredMm, $remainderMm, 3),
+                    3,
+                );
+            }
+
+            $soldQuantity = bcdiv($requiredMm, '1000', 3);
+
+            $saleMovement = StockMovement::query()->create([
+                'product_id' => $product->id,
+                'from_location_id' => $segment->location_id,
+                'to_location_id' => null,
+                'quantity' => $soldQuantity,
+                'type' => StockMovementType::SALE,
+                'comment' => $comment,
+                'user_id' => $userId,
+            ]);
+
+            $wasteMovement = null;
+
+            if (bccomp($wasteMm, '0', 3) > 0) {
+                $wasteMovement = StockMovement::query()->create([
+                    'product_id' => $product->id,
+                    'from_location_id' => $segment->location_id,
+                    'to_location_id' => null,
+                    'quantity' => bcdiv($wasteMm, '1000', 3),
+                    'type' => StockMovementType::WRITE_OFF,
+                    'comment' => "Отход при резке. {$comment}",
+                    'user_id' => $userId,
+                ]);
+            }
+
+            $segment->update(['status' => ProductSegmentStatus::CONSUMED]);
+
+            $remainder = null;
+
+            if (bccomp($remainderMm, '0', 3) > 0) {
+                $remainder = ProductSegment::query()->create([
+                    'product_id' => $product->id,
+                    'location_id' => $segment->location_id,
+                    'parent_segment_id' => $segment->id,
+                    'length_mm' => $remainderMm,
+                    'status' => ProductSegmentStatus::AVAILABLE,
+                    'stock_movement_id' => $saleMovement->id,
+                ]);
+            }
+
+            $consumeMovement = SegmentMovement::query()->create([
+                'product_segment_id' => $segment->id,
+                'product_id' => $product->id,
+                'type' => SegmentMovementType::CONSUME,
+                'length_mm' => $requiredMm,
+                'stock_movement_id' => $saleMovement->id,
+                'order_item_id' => null,
+                'comment' => $comment,
+                'user_id' => $userId,
+            ]);
+
+            $scrapMovement = null;
+
+            if ($wasteMovement !== null) {
+                $scrapMovement = SegmentMovement::query()->create([
+                    'product_segment_id' => $segment->id,
+                    'product_id' => $product->id,
+                    'type' => SegmentMovementType::SCRAP,
+                    'length_mm' => $wasteMm,
+                    'stock_movement_id' => $wasteMovement->id,
+                    'order_item_id' => null,
+                    'comment' => "Отход при резке ({$cutWidthMm} мм пропил). {$comment}",
+                    'user_id' => $userId,
+                ]);
+            }
+
+            $splitMovement = null;
+
+            if ($remainder !== null) {
+                $splitMovement = SegmentMovement::query()->create([
+                    'product_segment_id' => $remainder->id,
+                    'product_id' => $product->id,
+                    'type' => SegmentMovementType::SPLIT,
+                    'from_location_id' => $segment->location_id,
+                    'to_location_id' => $segment->location_id,
+                    'length_mm' => $remainderMm,
+                    'stock_movement_id' => $saleMovement->id,
+                    'order_item_id' => null,
+                    'comment' => "Остаток отрезка #{$segment->id}. {$comment}",
+                    'user_id' => $userId,
+                ]);
+            }
+
+            if ($soldAt !== null) {
+                foreach (array_filter([$saleMovement, $wasteMovement, $remainder, $consumeMovement, $scrapMovement, $splitMovement]) as $model) {
+                    DB::table($model->getTable())
+                        ->where('id', $model->getKey())
+                        ->update(['created_at' => $soldAt, 'updated_at' => $soldAt]);
+                }
+            }
+
+            $this->syncLocationStock($product->id, $segment->location_id);
+        }, attempts: 3);
+    }
+
+    /**
      * Возврат товара с учётом по отрезкам: создаёт новый физический
      * отрезок измеренной длины (как при поступлении).
      *

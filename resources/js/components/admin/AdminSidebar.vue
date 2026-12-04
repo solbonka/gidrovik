@@ -31,6 +31,7 @@ import {
     ChevronDown,
     Users,
     ShoppingCart,
+    RefreshCw,
 } from '@lucide/vue';
 import { Button } from '@/components/ui/button';
 import type { Permission } from '@/types/auth';
@@ -110,6 +111,7 @@ const navigationGroups: NavigationGroup[] = [
         title: 'Магазин',
         items: [
             { name: 'Заказы', href: '/admin/orders', icon: ShoppingCart, permission: 'orders.manage' },
+            { name: 'Обмен с 1С', href: '/admin/onec', icon: RefreshCw, permission: 'catalog.manage' },
         ],
     },
     {

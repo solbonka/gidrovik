@@ -16,7 +16,7 @@ class StockMovementController extends Controller
     {
         $validated = $request->validate([
             'product_id' => ['nullable', 'integer', 'exists:products,id'],
-            'type' => ['nullable', 'string', 'in:receipt,transfer,write_off,return,inventory'],
+            'type' => ['nullable', 'string', 'in:receipt,transfer,write_off,return,inventory,pick'],
             'search' => ['nullable', 'string', 'max:255'],
         ]);
 

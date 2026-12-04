@@ -3,18 +3,32 @@
 namespace App\Http\Controllers\Admin;
 
 use App\Enums\OrderStatus;
+use App\Enums\ProductSegmentStatus;
+use App\Enums\StockMovementType;
 use App\Http\Controllers\Controller;
+use App\Models\Location;
 use App\Models\Order;
+use App\Models\ProductSegment;
+use App\Models\StockMovement;
+use App\Models\Warehouse;
+use App\Models\WarehouseStock;
 use App\Queue\Jobs\SendOrderStatusChangedEmail;
 use App\Services\Admin\ProductSegmentService;
+use App\Services\Admin\StockMovementService;
+use App\Services\OrderStockService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 use Inertia\Response;
 
 class OrderController extends Controller
 {
-    public function __construct(private readonly ProductSegmentService $productSegments) {}
+    public function __construct(
+        private readonly ProductSegmentService $productSegments,
+        private readonly OrderStockService $orderStock,
+    ) {}
 
     public function index(Request $request): Response
     {
@@ -122,9 +136,9 @@ class OrderController extends Controller
 
         $availableSegments = $lengthProductIds === []
             ? collect()
-            : \App\Models\ProductSegment::query()
+            : ProductSegment::query()
                 ->whereIn('product_id', $lengthProductIds)
-                ->where('status', \App\Enums\ProductSegmentStatus::AVAILABLE)
+                ->where('status', ProductSegmentStatus::AVAILABLE)
                 ->with('location:id,number', 'location.rack:id,code,name')
                 ->orderBy('length_mm')
                 ->get()
@@ -133,6 +147,8 @@ class OrderController extends Controller
         $orderData = [
             'id' => $order->id,
             'order_number' => $order->order_number,
+            'onec_doc_number' => $order->onec_doc_number,
+            'onec_exported_at' => $order->onec_exported_at?->format('d.m.Y H:i'),
             'customer_name' => $order->customer_name,
             'customer_email' => $order->customer_email,
             'customer_phone' => $order->customer_phone,
@@ -182,6 +198,7 @@ class OrderController extends Controller
 
         return Inertia::render('admin/orders/Show', [
             'order' => $orderData,
+            'stock' => $this->stockData($order),
             'statuses' => collect(OrderStatus::cases())
                 ->map(fn (OrderStatus $status): array => [
                     'value' => $status->value,
@@ -189,6 +206,142 @@ class OrderController extends Controller
                 ])
                 ->values(),
         ]);
+    }
+
+    /**
+     * Данные складского баланса и доступных ячеек для комплектации
+     * количественных позиций заказа на продающем складе.
+     *
+     * @return array{warehouse_id: int, warehouse_name: ?string, items: array<int, array{balance: float, picked: float, ordered: float, cells: array<int, array{id: int, code: string, quantity: float}>}>}|null
+     */
+    private function stockData(Order $order): ?array
+    {
+        $warehouseId = $this->orderStock->saleWarehouseId();
+
+        $productIds = $order->items
+            ->filter(fn ($item) => ! $item->product?->usesLengthStock())
+            ->pluck('product_id')
+            ->unique()
+            ->values()
+            ->all();
+
+        if ($warehouseId === null || $productIds === []) {
+            return null;
+        }
+
+        $balances = WarehouseStock::query()
+            ->where('warehouse_id', $warehouseId)
+            ->whereIn('product_id', $productIds)
+            ->pluck('quantity', 'product_id');
+
+        $cells = DB::table('product_location as pl')
+            ->join('locations', 'pl.location_id', '=', 'locations.id')
+            ->join('racks', 'locations.rack_id', '=', 'racks.id')
+            ->where('racks.warehouse_id', $warehouseId)
+            ->whereIn('pl.product_id', $productIds)
+            ->where('pl.quantity', '>', 0)
+            ->select([
+                'pl.product_id',
+                'pl.location_id',
+                'pl.quantity',
+                'racks.code as rack_code',
+                'locations.number',
+            ])
+            ->get()
+            ->groupBy('product_id');
+
+        $picked = StockMovement::query()
+            ->where('type', StockMovementType::PICK)
+            ->where('comment', 'Комплектация '.$order->order_number)
+            ->whereIn('product_id', $productIds)
+            ->selectRaw('product_id, SUM(quantity) AS qty')
+            ->groupBy('product_id')
+            ->pluck('qty', 'product_id');
+
+        $ordered = $order->items
+            ->filter(fn ($item) => in_array($item->product_id, $productIds, true))
+            ->groupBy('product_id')
+            ->map(fn ($group) => (float) $group->sum('quantity'));
+
+        $warehouseName = Warehouse::query()->whereKey($warehouseId)->value('name');
+
+        return [
+            'warehouse_id' => $warehouseId,
+            'warehouse_name' => is_string($warehouseName) ? $warehouseName : null,
+            'items' => collect($productIds)->mapWithKeys(function (int $productId) use (
+                $balances, $cells, $picked, $ordered,
+            ): array {
+                return [$productId => [
+                    'balance' => (float) ($balances[$productId] ?? 0),
+                    'picked' => (float) ($picked[$productId] ?? 0),
+                    'ordered' => (float) ($ordered[$productId] ?? 0),
+                    'cells' => ($cells->get($productId) ?? collect())->map(fn ($cell): array => [
+                        'id' => (int) $cell->location_id,
+                        'code' => $cell->rack_code.'-'.$cell->number,
+                        'quantity' => (float) $cell->quantity,
+                    ])->values()->all(),
+                ]];
+            })->all(),
+        ];
+    }
+
+    /**
+     * Комплектация: списание позиций заказа с выбранных ячеек
+     * продающего склада (без изменения warehouse_stock).
+     */
+    public function pick(Request $request, Order $order, StockMovementService $stockMovements): RedirectResponse
+    {
+        $validated = $request->validate([
+            'picks' => ['required', 'array', 'min:1'],
+            'picks.*.product_id' => ['required', 'integer', 'exists:products,id'],
+            'picks.*.location_id' => ['required', 'integer', 'exists:locations,id'],
+            'picks.*.quantity' => ['required', 'numeric', 'gt:0'],
+        ]);
+
+        $warehouseId = $this->orderStock->saleWarehouseId();
+
+        if ($warehouseId === null) {
+            return back()->with('error', 'Не настроен склад продаж (ONEC_SALE_WAREHOUSE_ID).');
+        }
+
+        /** @var array<int, array{product_id: int, location_id: int|string, quantity: string}> $picks */
+        $picks = $validated['picks'];
+
+        $locationIds = collect($picks)
+            ->pluck('location_id')
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->all();
+
+        $validLocationIds = Location::query()
+            ->whereIn('id', $locationIds)
+            ->whereHas('rack', fn ($query) => $query->where('warehouse_id', $warehouseId))
+            ->pluck('id')
+            ->all();
+
+        $comment = 'Комплектация '.$order->order_number;
+
+        DB::transaction(function () use ($picks, $validLocationIds, $stockMovements, $comment, $request): void {
+            foreach ($picks as $pick) {
+                $locationId = (int) $pick['location_id'];
+
+                if (! in_array($locationId, $validLocationIds, true)) {
+                    throw ValidationException::withMessages([
+                        'picks' => 'Ячейка не принадлежит складу продаж.',
+                    ]);
+                }
+
+                $stockMovements->pickFromLocation(
+                    (int) $pick['product_id'],
+                    $locationId,
+                    (string) $pick['quantity'],
+                    $comment,
+                    $request->user()?->id,
+                );
+            }
+        });
+
+        return back()->with('success', 'Товар списан с ячеек.');
     }
 
     public function updateStatus(Request $request, Order $order): RedirectResponse
@@ -274,6 +427,9 @@ class OrderController extends Controller
         // Снимаем резервы отрезков и возвращаем уже вырезанный товар
         $this->productSegments->releaseForOrder($order, auth()->id());
         $this->productSegments->returnForOrder($order, auth()->id());
+
+        // Возвращаем списанные количественные остатки (если списание было)
+        $this->orderStock->restoreForOrder($order, auth()->id());
 
         $oldStatus = $order->status;
 

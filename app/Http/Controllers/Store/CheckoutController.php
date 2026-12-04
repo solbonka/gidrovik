@@ -8,6 +8,7 @@ use App\Models\Cart;
 use App\Models\Order;
 use App\Queue\Jobs\SendOrderConfirmationEmail;
 use App\Services\Admin\ProductSegmentService;
+use App\Services\OrderStockService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -60,7 +61,7 @@ class CheckoutController extends Controller
         ]);
     }
 
-    public function store(Request $request, ProductSegmentService $segmentService): RedirectResponse
+    public function store(Request $request, ProductSegmentService $segmentService, OrderStockService $orderStockService): RedirectResponse
     {
         $cart = $this->getCart();
 
@@ -155,6 +156,9 @@ class CheckoutController extends Controller
 
             // Резервируем физические отрезки под позиции заказа
             $segmentService->reserveForOrder($order, Auth::id());
+
+            // Списываем количественные остатки (могут уходить в минус)
+            $orderStockService->deductForOrder($order, Auth::id());
 
             // Merge guest cart into user cart if applicable
             if (Auth::check() && session('guest_cart_id')) {

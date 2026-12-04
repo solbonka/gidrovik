@@ -51,6 +51,7 @@ interface LocationProduct {
     quantity: number;
     unit?: string;
     stock_mode?: string;
+    warehouse_balance?: string | null;
     segments?: Array<{ id: number; length_mm: number; status: string }>;
 }
 
@@ -68,6 +69,7 @@ interface Rack {
     id: number;
     code: string;
     name: string | null;
+    warehouse_id: number | null;
     locations_count: number;
     locations: Location[];
 }
@@ -101,6 +103,7 @@ interface ProductDetails {
     code: string | null;
     article: string | null;
     quantity: string | number;
+    unit?: string;
     stock_mode?: string;
 }
 
@@ -123,6 +126,8 @@ interface Props {
         id: number;
         name: string;
     } | null;
+    negativeCounts?: Record<number, number>;
+    saleWarehouseId?: number | null;
 }
 
 type Operation = 'receipt' | 'write_off' | 'transfer' | 'return' | 'inventory';
@@ -215,6 +220,45 @@ const inventoryRows = ref<
 >([]);
 
 const catalogProduct = ref<Product | null>(null);
+
+// Баланс warehouse_stock склада этой ячейки для выбранного товара
+const opWarehouseBalance = ref<{
+    warehouse_name: string | null;
+    quantity: string | null;
+} | null>(null);
+const opBalanceKey = ref('');
+
+const loadOpWarehouseBalance = (): void => {
+    const productId = Number(operationForm.value.product_id);
+    const locationId = locationModal.value.locationId;
+
+    opWarehouseBalance.value = null;
+    opBalanceKey.value = '';
+
+    if (!productId || !locationId || isLengthProduct.value) {
+        return;
+    }
+
+    const key = `${productId}:${locationId}`;
+
+    if (opBalanceKey.value === key) {
+        return;
+    }
+
+    opBalanceKey.value = key;
+
+    fetch(
+        `/admin/stock/warehouse-balance?product_id=${productId}&location_id=${locationId}`,
+        { headers: { Accept: 'application/json' } },
+    )
+        .then((response) => (response.ok ? response.json() : null))
+        .then((data) => {
+            if (opBalanceKey.value === key) {
+                opWarehouseBalance.value = data;
+            }
+        })
+        .catch(() => {});
+};
 
 const selectedProduct = computed(() => {
     const id = Number(operationForm.value.product_id);
@@ -529,7 +573,7 @@ const viewLocationProducts = (
         .then((data) => {
             const products = data.products || [];
             locationModal.value.products = (products as LocationProduct[]).filter(
-                (product) => Number(product.quantity) > 0,
+                (product) => Number(product.quantity) !== 0,
             );
             locationModal.value.loading = false;
         })
@@ -554,7 +598,7 @@ const refreshLocationProducts = (): void => {
         .then((data) => {
             const products = data.products || [];
             locationModal.value.products = (products as LocationProduct[]).filter(
-                (product) => Number(product.quantity) > 0,
+                (product) => Number(product.quantity) !== 0,
             );
         })
         .catch((error) => {
@@ -597,8 +641,13 @@ const closeOperation = (): void => {
 };
 
 watch(
-    () => operationForm.value.product_id,
-    (productId) => {
+    [
+        () => operationForm.value.product_id,
+        () => locationModal.value.locationId,
+        catalogProduct,
+    ],
+    () => {
+        const productId = operationForm.value.product_id;
         const product = locationModal.value.products.find(
             (item) => item.id === Number(productId),
         );
@@ -614,6 +663,8 @@ watch(
         if (isLengthProduct.value) {
             initSegmentForm();
         }
+
+        loadOpWarehouseBalance();
     },
 );
 
@@ -735,6 +786,7 @@ const submitOperation = (): void => {
             onSuccess: () => {
                 closeOperation();
                 refreshLocationProducts();
+                router.reload({ only: ['racks', 'negativeCounts'] });
             },
             onError: (errors) => {
                 const message = Object.values(errors).flat().join(', ') || 'Ошибка при выполнении операции.';
@@ -760,6 +812,7 @@ const showProductDetails = (product: LocationProduct): void => {
             code: product.code,
             article: product.article,
             quantity: product.quantity,
+            unit: product.unit,
             stock_mode: product.stock_mode,
         },
         locations: [],
@@ -774,7 +827,7 @@ const showProductDetails = (product: LocationProduct): void => {
         .then((data) => {
             const locations = data.locations || [];
             const filteredLocations = (locations as ProductStockLocation[]).filter(
-                (location) => Number(location.quantity) > 0,
+                (location) => Number(location.quantity) !== 0,
             );
 
             productDetailsModal.value.locations = filteredLocations;
@@ -894,6 +947,25 @@ const closeProductDetails = (): void => {
                         >
                             {{ rack.code }}
                         </p>
+                        <Link
+                            v-if="
+                                rack.warehouse_id !== null &&
+                                (negativeCounts?.[rack.warehouse_id] ?? 0) > 0
+                            "
+                            :href="
+                                rack.warehouse_id === saleWarehouseId
+                                    ? '/admin/stock/warehouse-deficit'
+                                    : '/admin/stock/movements'
+                            "
+                            class="mt-1.5 inline-flex items-center gap-1 rounded-full bg-destructive/10 px-2 py-0.5 text-xs font-medium text-destructive hover:bg-destructive/20"
+                            :title="
+                                rack.warehouse_id === saleWarehouseId
+                                    ? 'Товары с отрицательным балансом — открыть отчёт дефицита'
+                                    : 'Товары с отрицательным балансом на складе'
+                            "
+                        >
+                            −{{ negativeCounts?.[rack.warehouse_id] }} позиций
+                        </Link>
                     </div>
 
                     <div class="flex shrink-0 gap-1">
@@ -959,7 +1031,9 @@ const closeProductDetails = (): void => {
                         :class="
                             locationQuantity(cell) > 0
                                 ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 hover:border-emerald-500/60 dark:text-emerald-300'
-                                : 'border-border bg-muted/40 text-muted-foreground hover:border-primary/30'
+                                : locationQuantity(cell) < 0
+                                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 hover:border-amber-500/60 dark:text-amber-300'
+                                  : 'border-border bg-muted/40 text-muted-foreground hover:border-primary/30'
                         "
                         :title="`Ячейка ${cell.code || cell.number}`"
                         @click="viewLocationProducts(cell)"
@@ -1145,6 +1219,32 @@ const closeProductDetails = (): void => {
                             "
                             @update:product="catalogProduct = $event"
                         />
+                        <p
+                            v-if="
+                                opWarehouseBalance?.warehouse_name &&
+                                opWarehouseBalance.quantity !== null
+                            "
+                            class="mt-1.5 text-xs text-muted-foreground"
+                            title="Сумма по ячейкам минус проданное, ожидающее комплектации"
+                        >
+                            Доступно на складе «{{
+                                opWarehouseBalance.warehouse_name
+                            }}»:
+                            <span
+                                class="tabular-nums"
+                                :class="
+                                    Number(opWarehouseBalance.quantity) < 0
+                                        ? 'text-base font-bold text-amber-600 dark:text-amber-400'
+                                        : ''
+                                "
+                                >{{ opWarehouseBalance.quantity }}</span
+                            >
+                            <template
+                                v-if="Number(opWarehouseBalance.quantity) < 0"
+                            >
+                                — этого товара не хватает
+                            </template>
+                        </p>
                     </div>
 
                     <!-- Учёт по количеству -->
@@ -1485,6 +1585,20 @@ const closeProductDetails = (): void => {
                             </span>
 
                                 <span class="flex shrink-0 items-center gap-2">
+                                <span
+                                    v-if="
+                                        product.warehouse_balance !==
+                                            null &&
+                                        product.warehouse_balance !==
+                                            undefined &&
+                                        Number(product.warehouse_balance) < 0
+                                    "
+                                    class="rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap text-amber-600 tabular-nums dark:text-amber-400"
+                                    title="Отрицательный баланс склада — продано больше, чем числится"
+                                >
+                                    {{ formatQuantity(product.warehouse_balance) }}
+                                    на складе
+                                </span>
                                 <span class="text-right">
                                     <span class="block text-sm font-bold tabular-nums">
                                         {{ formatQuantity(product.quantity) }}
@@ -1575,7 +1689,7 @@ const closeProductDetails = (): void => {
                         >
                             {{ formatQuantity(productDetailsModal.totalQuantity) }}
                         </span>
-                        <span class="text-lg font-medium text-emerald-700 dark:text-emerald-300">м</span>
+                        <span class="text-lg font-medium text-emerald-700 dark:text-emerald-300">{{ productDetailsModal.product?.unit || 'шт.' }}</span>
                     </div>
 
                     <div
@@ -1609,7 +1723,8 @@ const closeProductDetails = (): void => {
                             </div>
                             <div class="text-right">
                                 <p class="text-xl font-bold tabular-nums">
-                                    {{ formatQuantity(location.quantity) }} м
+                                    {{ formatQuantity(location.quantity) }}
+                                    {{ productDetailsModal.product?.unit || 'шт.' }}
                                 </p>
                                 <p
                                     v-if="location.segments?.length"

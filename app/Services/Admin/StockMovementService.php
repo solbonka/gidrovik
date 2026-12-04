@@ -5,6 +5,7 @@ namespace App\Services\Admin;
 use App\Enums\StockMovementType;
 use App\Models\Location;
 use App\Models\Product;
+use App\Models\Rack;
 use App\Models\StockMovement;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -107,10 +108,17 @@ class StockMovementService
                     ]);
             }
 
+            $this->adjustWarehouseStock(
+                $product->id,
+                $this->warehouseIdOf($location),
+                $quantity,
+            );
+
             return StockMovement::query()->create([
                 'product_id' => $product->id,
                 'from_location_id' => null,
                 'to_location_id' => $location->id,
+                'warehouse_id' => $this->warehouseIdOf($location),
                 'quantity' => $quantity,
                 'type' => StockMovementType::RECEIPT,
                 'comment' => $comment,
@@ -225,10 +233,19 @@ class StockMovementService
                     ]);
             }
 
+            $fromWarehouseId = $this->warehouseIdOf($locations->get($fromLocationId));
+            $toWarehouseId = $this->warehouseIdOf($locations->get($toLocationId));
+
+            if ($fromWarehouseId !== $toWarehouseId) {
+                $this->adjustWarehouseStock($product->id, $fromWarehouseId, '-'.$quantity);
+                $this->adjustWarehouseStock($product->id, $toWarehouseId, $quantity);
+            }
+
             return StockMovement::query()->create([
                 'product_id' => $product->id,
                 'from_location_id' => $fromLocationId,
                 'to_location_id' => $toLocationId,
+                'warehouse_id' => $fromWarehouseId,
                 'quantity' => $quantity,
                 'type' => StockMovementType::TRANSFER,
                 'comment' => $comment,
@@ -291,10 +308,17 @@ class StockMovementService
                     'updated_at' => $now,
                 ]);
 
+            $this->adjustWarehouseStock(
+                $product->id,
+                $this->warehouseIdOf($location),
+                '-'.$quantity,
+            );
+
             return StockMovement::query()->create([
                 'product_id' => $product->id,
                 'from_location_id' => $location->id,
                 'to_location_id' => null,
+                'warehouse_id' => $this->warehouseIdOf($location),
                 'quantity' => $quantity,
                 'type' => StockMovementType::WRITE_OFF,
                 'comment' => $comment,
@@ -376,10 +400,17 @@ class StockMovementService
                     ]);
             }
 
+            $this->adjustWarehouseStock(
+                $product->id,
+                $this->warehouseIdOf($location),
+                $quantity,
+            );
+
             return StockMovement::query()->create([
                 'product_id' => $product->id,
                 'from_location_id' => null,
                 'to_location_id' => $location->id,
+                'warehouse_id' => $this->warehouseIdOf($location),
                 'quantity' => $quantity,
                 'type' => StockMovementType::RETURN,
                 'comment' => $comment,
@@ -458,6 +489,12 @@ class StockMovementService
 
             $isShortage = bccomp($actualQuantity, $currentQuantity, 3) < 0;
 
+            $this->adjustWarehouseStock(
+                $product->id,
+                $this->warehouseIdOf($location),
+                bcsub($actualQuantity, $currentQuantity, 3),
+            );
+
             $movementComment = trim(
                 ($comment ?? '')
                 .' Инвентаризация: было '
@@ -472,12 +509,170 @@ class StockMovementService
                 'product_id' => $product->id,
                 'from_location_id' => $isShortage ? $location->id : null,
                 'to_location_id' => $isShortage ? null : $location->id,
+                'warehouse_id' => $this->warehouseIdOf($location),
                 'quantity' => $difference,
                 'type' => StockMovementType::INVENTORY,
                 'comment' => $movementComment,
                 'user_id' => $userId,
             ]);
         }, attempts: 3);
+    }
+
+    /**
+     * Комплектация заказа: списывает товар из конкретной ячейки без
+     * изменения warehouse_stock (баланс склада уже уменьшен при продаже).
+     * Ячейка не может уйти в минус.
+     */
+    public function pickFromLocation(
+        int $productId,
+        int $locationId,
+        string|int|float $quantity,
+        ?string $comment,
+        ?int $userId,
+    ): StockMovement {
+        $this->assertQuantityStockMode($productId);
+
+        return DB::transaction(function () use (
+            $productId,
+            $locationId,
+            $quantity,
+            $comment,
+            $userId,
+        ): StockMovement {
+            $product = Product::query()
+                ->whereKey($productId)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $quantity = $this->normalizeQuantity($quantity, $product->unit);
+
+            $location = Location::query()
+                ->whereKey($locationId)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $stock = DB::table('product_location')
+                ->where('product_id', $product->id)
+                ->where('location_id', $location->id)
+                ->lockForUpdate()
+                ->first();
+
+            $currentQuantity = (string) ($stock->quantity ?? '0');
+
+            if (bccomp($currentQuantity, $quantity, 3) < 0) {
+                throw ValidationException::withMessages([
+                    'quantity' => 'Недостаточно товара в выбранной ячейке.',
+                ]);
+            }
+
+            DB::table('product_location')
+                ->where('product_id', $product->id)
+                ->where('location_id', $location->id)
+                ->decrement('quantity', $quantity, [
+                    'updated_at' => now(),
+                ]);
+
+            return StockMovement::query()->create([
+                'product_id' => $product->id,
+                'from_location_id' => $location->id,
+                'to_location_id' => null,
+                'warehouse_id' => $this->warehouseIdOf($location),
+                'quantity' => $quantity,
+                'type' => StockMovementType::PICK,
+                'comment' => $comment,
+                'user_id' => $userId,
+            ]);
+        }, attempts: 3);
+    }
+
+    /**
+     * Движение по балансу склада (warehouse_stock) без привязки к ячейке —
+     * продажи/возвраты. signedQuantity со знаком: '-' списывает,
+     * '+' возвращает. Баланс может уходить в минус.
+     */
+    public function warehouseMovement(
+        int $productId,
+        int $warehouseId,
+        string $signedQuantity,
+        StockMovementType $type,
+        ?string $comment,
+        ?int $userId,
+    ): StockMovement {
+        return DB::transaction(function () use (
+            $productId,
+            $warehouseId,
+            $signedQuantity,
+            $type,
+            $comment,
+            $userId,
+        ): StockMovement {
+            $this->adjustWarehouseStock($productId, $warehouseId, $signedQuantity);
+
+            return StockMovement::query()->create([
+                'product_id' => $productId,
+                'from_location_id' => null,
+                'to_location_id' => null,
+                'warehouse_id' => $warehouseId,
+                'quantity' => str_starts_with($signedQuantity, '-')
+                    ? substr($signedQuantity, 1)
+                    : $signedQuantity,
+                'type' => $type,
+                'comment' => $comment,
+                'user_id' => $userId,
+            ]);
+        }, attempts: 3);
+    }
+
+    /**
+     * id склада, которому принадлежит ячейка (через стеллаж).
+     */
+    private function warehouseIdOf(Location $location): ?int
+    {
+        $rack = $location->rack;
+
+        return $rack instanceof Rack ? $rack->warehouse_id : null;
+    }
+
+    /**
+     * Двигает баланс продаж склада (warehouse_stock). В отличие от
+     * product_location может уходить в минус — «продано, но не
+     * укомплектовано». signedQuantity — со знаком (+/-).
+     */
+    private function adjustWarehouseStock(
+        int $productId,
+        ?int $warehouseId,
+        string $signedQuantity,
+    ): void {
+        if ($warehouseId === null) {
+            return;
+        }
+
+        $stock = DB::table('warehouse_stock')
+            ->where('product_id', $productId)
+            ->where('warehouse_id', $warehouseId)
+            ->lockForUpdate()
+            ->first();
+
+        $now = now();
+        $newQuantity = bcadd((string) ($stock->quantity ?? '0'), $signedQuantity, 3);
+
+        if ($stock === null) {
+            DB::table('warehouse_stock')->insert([
+                'product_id' => $productId,
+                'warehouse_id' => $warehouseId,
+                'quantity' => $newQuantity,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+        } else {
+            DB::table('warehouse_stock')
+                ->where('product_id', $productId)
+                ->where('warehouse_id', $warehouseId)
+                ->update([
+                    'quantity' => $newQuantity,
+                    'updated_at' => $now,
+                ]);
+        }
     }
 
     private function assertQuantityStockMode(int $productId): void

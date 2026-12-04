@@ -15,6 +15,7 @@ class StockMovement extends Model
         'product_id',
         'from_location_id',
         'to_location_id',
+        'warehouse_id',
         'quantity',
         'type',
         'comment',
@@ -45,6 +46,11 @@ class StockMovement extends Model
             Location::class,
             'to_location_id'
         );
+    }
+
+    public function warehouse(): BelongsTo
+    {
+        return $this->belongsTo(Warehouse::class);
     }
 
     public function user(): BelongsTo

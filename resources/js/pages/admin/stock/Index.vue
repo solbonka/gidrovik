@@ -140,6 +140,12 @@ const quickLinks: QuickLink[] = [
         tone: 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
     },
     {
+        label: 'Дефицит склада',
+        href: '/admin/stock/warehouse-deficit',
+        icon: Warehouse,
+        tone: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
+    },
+    {
         label: 'Журнал операций',
         href: '/admin/stock/movements',
         icon: History,

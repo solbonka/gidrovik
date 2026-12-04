@@ -104,10 +104,19 @@ class StockOperationApiController extends Controller
         ]);
         $validator->validate();
 
+        $warehouseId = DB::table('locations')
+            ->join('racks', 'locations.rack_id', '=', 'racks.id')
+            ->where('locations.id', $locationId)
+            ->value('racks.warehouse_id');
+
         $products = DB::table('product_location')
             ->join('products', 'product_location.product_id', '=', 'products.id')
+            ->leftJoin('warehouse_stock', function ($join) use ($warehouseId): void {
+                $join->on('warehouse_stock.product_id', '=', 'product_location.product_id')
+                    ->where('warehouse_stock.warehouse_id', '=', $warehouseId ?? 0);
+            })
             ->where('product_location.location_id', $locationId)
-            ->where('product_location.quantity', '>', 0)
+            ->where('product_location.quantity', '!=', 0)
             ->select([
                 'products.id',
                 'products.name',
@@ -115,6 +124,7 @@ class StockOperationApiController extends Controller
                 'products.article',
                 'products.stock_mode',
                 'product_location.quantity',
+                'warehouse_stock.quantity as warehouse_balance',
             ])
             ->get();
 
@@ -150,12 +160,51 @@ class StockOperationApiController extends Controller
                 'article' => $item->article ?? null,
                 'quantity' => rtrim(rtrim(bcadd((string) $item->quantity, '0', 3), '0'), '.'),
                 'stock_mode' => $item->stock_mode ?? 'quantity',
+                'warehouse_balance' => $item->warehouse_balance === null
+                    ? null
+                    : rtrim(rtrim(bcadd((string) $item->warehouse_balance, '0', 3), '0'), '.'),
                 'segments' => $segments,
             ];
         });
 
         return response()->json([
             'products' => $products,
+        ]);
+    }
+
+    /**
+     * Баланс warehouse_stock товара на складе, которому принадлежит ячейка.
+     * Используется для подсказки «на складе минус» в формах операций.
+     */
+    public function warehouseBalance(Request $request): JsonResponse
+    {
+        $data = Validator::make($request->query(), [
+            'product_id' => ['required', 'integer', 'exists:products,id'],
+            'location_id' => ['required', 'integer', 'exists:locations,id'],
+        ])->validate();
+
+        $warehouseId = DB::table('locations')
+            ->join('racks', 'locations.rack_id', '=', 'racks.id')
+            ->where('locations.id', (int) $data['location_id'])
+            ->value('racks.warehouse_id');
+
+        if ($warehouseId === null) {
+            return response()->json(['warehouse_id' => null, 'warehouse_name' => null, 'quantity' => null]);
+        }
+
+        $quantity = DB::table('warehouse_stock')
+            ->where('product_id', (int) $data['product_id'])
+            ->where('warehouse_id', $warehouseId)
+            ->value('quantity');
+
+        $formatted = $quantity === null
+            ? '0'
+            : rtrim(rtrim(bcadd((string) $quantity, '0', 3), '0'), '.');
+
+        return response()->json([
+            'warehouse_id' => (int) $warehouseId,
+            'warehouse_name' => DB::table('warehouses')->where('id', $warehouseId)->value('name'),
+            'quantity' => $formatted === '-0' ? '0' : $formatted,
         ]);
     }
 
@@ -172,7 +221,7 @@ class StockOperationApiController extends Controller
             ->join('locations', 'product_location.location_id', '=', 'locations.id')
             ->join('racks', 'locations.rack_id', '=', 'racks.id')
             ->where('product_location.product_id', $productId)
-            ->where('product_location.quantity', '>', 0)
+            ->where('product_location.quantity', '!=', 0)
             ->select([
                 'locations.id',
                 'locations.number',

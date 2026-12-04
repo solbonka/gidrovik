@@ -11,6 +11,7 @@ use App\Models\Rack;
 use App\Models\StockMovement;
 use App\Models\Warehouse;
 use App\Services\Admin\RackService;
+use App\Services\OrderStockService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Support\Facades\DB;
@@ -60,6 +61,17 @@ class RackController extends Controller
                 ->all();
         }
 
+        // Товары с отрицательным балансом по каждому складу (warehouse_stock)
+        $negativeCounts = DB::table('warehouse_stock')
+            ->select('warehouse_id', DB::raw('COUNT(*) as total'))
+            ->where('quantity', '<', 0)
+            ->groupBy('warehouse_id')
+            ->pluck('total', 'warehouse_id')
+            ->map(fn ($value) => (int) $value)
+            ->all();
+
+        $saleWarehouseId = app(OrderStockService::class)->saleWarehouseId();
+
         $racks = $racks->map(function ($rack) use ($locationQuantities) {
             $rackCode = $rack->code;
 
@@ -67,6 +79,7 @@ class RackController extends Controller
                 'id' => $rack->id,
                 'code' => $rack->code,
                 'name' => $rack->name,
+                'warehouse_id' => $rack->warehouse_id,
                 'locations_count' => $rack->locations_count,
                 'locations' => $rack->locations->map(function ($location) use ($locationQuantities, $rackCode) {
                     return [
@@ -114,6 +127,8 @@ class RackController extends Controller
             'categories' => $categories,
             'warehouses' => $warehouses,
             'selectedWarehouse' => $selectedWarehouse,
+            'negativeCounts' => $negativeCounts,
+            'saleWarehouseId' => $saleWarehouseId,
         ]);
     }
 
@@ -209,7 +224,7 @@ class RackController extends Controller
         $products = DB::table('product_location')
             ->join('products', 'product_location.product_id', '=', 'products.id')
             ->where('product_location.location_id', $location->id)
-            ->where('product_location.quantity', '>', 0)
+            ->where('product_location.quantity', '!=', 0)
             ->select([
                 'products.id',
                 'products.name',

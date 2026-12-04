@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Head, Link, useForm } from '@inertiajs/vue3';
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import {
     Check,
     LoaderCircle,
@@ -28,11 +28,18 @@ interface ProductOption {
     name: string;
     code: string | null;
     article: string | null;
-    unit: string;
+    unit?: string;
+    stock_mode?: string;
     stock_quantity?: number;
     minimum_stock?: number | null;
     characteristics?: string;
     category_id?: number | string | null;
+}
+
+interface WarehouseBalance {
+    warehouse_id: number | null;
+    warehouse_name: string | null;
+    quantity: string | null;
 }
 
 interface RackOption {
@@ -89,6 +96,66 @@ const cacheProduct = (product: ProductOption | null): void => {
 
 const unitFor = (productId: string): string | null =>
     productCache.value[Number(productId)]?.unit ?? null;
+
+/* ---------- Баланс склада для выбранной ячейки ---------- */
+
+const balances = ref<Record<number, WarehouseBalance | null | undefined>>({});
+const balanceKeys = ref<Record<number, string>>({});
+
+watch(
+    items,
+    () => {
+        for (const item of items.value) {
+            const productId = item.product_id;
+            const locationId = item.location_id;
+
+            if (!productId || !locationId) {
+                delete balances.value[item.uid];
+                balanceKeys.value[item.uid] = '';
+                continue;
+            }
+
+            const product = productCache.value[Number(productId)];
+
+            if (product?.stock_mode === 'length') {
+                delete balances.value[item.uid];
+                balanceKeys.value[item.uid] = 'length';
+                continue;
+            }
+
+            const key = `${productId}:${locationId}`;
+
+            if (balanceKeys.value[item.uid] === key) {
+                continue;
+            }
+
+            balanceKeys.value[item.uid] = key;
+            balances.value[item.uid] = undefined;
+
+            fetch(
+                `/admin/stock/warehouse-balance?product_id=${productId}&location_id=${locationId}`,
+                { headers: { Accept: 'application/json' } },
+            )
+                .then((response) => (response.ok ? response.json() : null))
+                .then((data: WarehouseBalance | null) => {
+                    balances.value[item.uid] = data;
+                })
+                .catch(() => {
+                    balances.value[item.uid] = null;
+                });
+        }
+    },
+    { deep: true },
+);
+
+const balanceFor = (uid: number): WarehouseBalance | null | undefined =>
+    balances.value[uid];
+
+const balanceIsNegative = (uid: number): boolean => {
+    const quantity = balanceFor(uid)?.quantity;
+
+    return quantity !== null && quantity !== undefined && Number(quantity) < 0;
+};
 
 // Новая позиция по умолчанию берёт ячейку предыдущей
 const addItem = (): void => {
@@ -253,6 +320,36 @@ const submit = (): void => {
                                         "
                                     />
                                 </StockField>
+                                <p
+                                    v-if="
+                                        balanceFor(item.uid) !== undefined &&
+                                        balanceFor(item.uid) !== null &&
+                                        balanceFor(item.uid)?.warehouse_name
+                                    "
+                                    class="mt-1.5 text-xs text-muted-foreground"
+                                    title="Сумма по ячейкам минус проданное, ожидающее комплектации"
+                                >
+                                    Доступно на складе «{{
+                                        balanceFor(item.uid)?.warehouse_name
+                                    }}»:
+                                    <span
+                                        class="tabular-nums"
+                                        :class="
+                                            balanceIsNegative(item.uid)
+                                                ? 'text-base font-bold text-amber-600 dark:text-amber-400'
+                                                : ''
+                                        "
+                                        >{{
+                                            balanceFor(item.uid)?.quantity
+                                        }}</span
+                                    >
+                                    <template v-if="unitFor(item.product_id)">
+                                        {{ unitFor(item.product_id) }}</template
+                                    >
+                                    <template v-if="balanceIsNegative(item.uid)">
+                                        — этого товара не хватает</template
+                                    >
+                                </p>
                             </div>
 
                             <QuantityField

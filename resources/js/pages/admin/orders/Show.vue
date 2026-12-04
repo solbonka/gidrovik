@@ -8,6 +8,7 @@ import {
     Check,
     ChevronDown,
     Copy,
+    Database,
     FileText,
     Mail,
     MessageSquare,
@@ -42,6 +43,8 @@ const props = defineProps<{
         status_label: string
         status_color: string
         created_at: string
+        onec_doc_number?: string | null
+        onec_exported_at?: string | null
         items: Array<{
             id: number
             product_id: number
@@ -75,6 +78,19 @@ const props = defineProps<{
             created_at: string
         }>
     }
+    stock?: {
+        warehouse_id: number
+        warehouse_name: string | null
+        items: Record<
+            number,
+            {
+                balance: number
+                picked: number
+                ordered: number
+                cells: Array<{ id: number; code: string; quantity: number }>
+            }
+        >
+    } | null
     statuses: OrderStatus[]
 }>()
 
@@ -128,6 +144,58 @@ function goNext() {
 
 // Новые записи сверху
 const history = computed(() => [...props.order.status_history].reverse())
+
+// Комплектация: выбор ячеек для списания количественных позиций
+const pickQty = ref<Record<number, Record<number, number>>>({})
+const pickProcessing = ref<number | null>(null)
+
+const stockItems = computed(() => {
+    const stock = props.stock
+    if (!stock) return []
+    return props.order.items
+        .filter((item) => item.stock_mode !== 'length')
+        .map((item) => ({ item, stock: stock.items[item.product_id] }))
+        .filter((row) => row.stock)
+})
+
+function pickQtyFor(productId: number, cellId: number): number | '' {
+    return pickQty.value[productId]?.[cellId] ?? ''
+}
+
+function setPickQty(productId: number, cellId: number, event: Event): void {
+    const value = Number((event.target as HTMLInputElement).value)
+    pickQty.value = {
+        ...pickQty.value,
+        [productId]: {
+            ...(pickQty.value[productId] ?? {}),
+            [cellId]: value > 0 ? value : 0,
+        },
+    }
+}
+
+function pickForProduct(productId: number): void {
+    const stock = props.stock?.items[productId]
+    if (!stock) return
+    const picks = stock.cells
+        .map((cell) => ({
+            product_id: productId,
+            location_id: cell.id,
+            quantity: pickQty.value[productId]?.[cell.id] ?? 0,
+        }))
+        .filter((pick) => pick.quantity > 0)
+    if (picks.length === 0) return
+    pickProcessing.value = productId
+    router.post(
+        route('admin.orders.pick', { order: props.order.order_number }),
+        { picks },
+        {
+            preserveScroll: true,
+            onFinish: () => {
+                pickProcessing.value = null
+            },
+        },
+    )
+}
 
 function formatPrice(price: string): string {
     return new Intl.NumberFormat('ru-RU').format(parseFloat(price))
@@ -238,6 +306,16 @@ const itemsCount = computed(() => props.order.items.reduce((sum, i) => sum + i.q
                     <p class="mt-1 flex items-center gap-1.5 text-sm text-muted-foreground">
                         <Calendar :size="14" />
                         Оформлен {{ order.created_at }}
+                    </p>
+                    <p
+                        v-if="order.onec_doc_number"
+                        class="mt-1 flex items-center gap-1.5 text-sm text-muted-foreground"
+                    >
+                        <Database :size="14" />
+                        1С: заказ покупателя № {{ order.onec_doc_number }}
+                        <template v-if="order.onec_exported_at">
+                            (выгружен {{ order.onec_exported_at }})
+                        </template>
                     </p>
                 </div>
             </div>
@@ -627,6 +705,85 @@ const itemsCount = computed(() => props.order.items.reduce((sum, i) => sum + i.q
                             {{ formatPrice(order.total_amount) }} ₽
                         </span>
                     </div>
+                </section>
+
+                <!-- Комплектация -->
+                <section
+                    v-if="stockItems.length"
+                    class="overflow-hidden rounded-2xl border bg-card shadow-sm"
+                    aria-labelledby="pick-title"
+                >
+                    <div class="border-b px-6 py-4">
+                        <h2 id="pick-title" class="font-semibold">
+                            Комплектация · {{ stock?.warehouse_name ?? 'склад' }}
+                        </h2>
+                        <p class="mt-1 text-xs text-muted-foreground">
+                            Списание товара с ячеек склада. Баланс склада уже уменьшен при
+                            продаже — здесь списывается физический товар.
+                        </p>
+                    </div>
+
+                    <ul class="divide-y">
+                        <li v-for="row in stockItems" :key="row.item.id" class="px-6 py-4">
+                            <div class="flex items-start justify-between gap-4">
+                                <div class="min-w-0">
+                                    <p class="font-medium">{{ row.item.name }}</p>
+                                    <p class="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                                        Заказано: {{ row.stock.ordered }} · Баланс склада:
+                                        <span
+                                            :class="
+                                                row.stock.balance < 0
+                                                    ? 'font-semibold text-amber-600'
+                                                    : ''
+                                            "
+                                        >
+                                            {{ row.stock.balance }}
+                                        </span>
+                                        · Укомплектовано: {{ row.stock.picked }}
+                                    </p>
+                                </div>
+                                <Button
+                                    size="sm"
+                                    :disabled="pickProcessing === row.item.product_id"
+                                    @click="pickForProduct(row.item.product_id)"
+                                >
+                                    {{ pickProcessing === row.item.product_id ? 'Списание…' : 'Списать' }}
+                                </Button>
+                            </div>
+
+                            <div v-if="row.stock.cells.length" class="mt-3 space-y-2">
+                                <div
+                                    v-for="cell in row.stock.cells"
+                                    :key="cell.id"
+                                    class="flex items-center justify-between gap-3 rounded-lg bg-muted/50 px-3 py-2 text-sm"
+                                >
+                                    <span class="font-medium">{{ cell.code }}</span>
+                                    <span class="text-xs text-muted-foreground tabular-nums">
+                                        доступно {{ cell.quantity }}
+                                    </span>
+                                    <Input
+                                        type="number"
+                                        min="0"
+                                        :max="cell.quantity"
+                                        step="any"
+                                        :model-value="pickQtyFor(row.item.product_id, cell.id)"
+                                        class="h-8 w-24 text-right"
+                                        placeholder="0"
+                                        @input="
+                                            setPickQty(
+                                                row.item.product_id,
+                                                cell.id,
+                                                $event as Event,
+                                            )
+                                        "
+                                    />
+                                </div>
+                            </div>
+                            <p v-else class="mt-3 text-sm text-amber-600">
+                                На складе нет товара в ячейках — укомплектовать нечего.
+                            </p>
+                        </li>
+                    </ul>
                 </section>
 
                 <!-- История -->

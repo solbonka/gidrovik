@@ -105,6 +105,7 @@ type MovementKind =
     | 'writeoff'
     | 'return'
     | 'inventory'
+    | 'pick'
     | 'other';
 
 const movementStyles: Record<
@@ -141,6 +142,12 @@ const movementStyles: Record<
         quantity: 'text-foreground',
         sign: '',
     },
+    pick: {
+        badge: 'bg-indigo-500/10 text-indigo-700 ring-indigo-600/20 dark:text-indigo-400',
+        icon: PackageMinus,
+        quantity: 'text-indigo-700 dark:text-indigo-400',
+        sign: '−',
+    },
     other: {
         badge: 'bg-muted text-muted-foreground ring-border',
         icon: History,
@@ -157,6 +164,7 @@ function movementKind(movement: Movement): MovementKind {
     if (/transfer|перемещ/.test(text)) return 'transfer';
     if (/write|issue|спис|расход/.test(text)) return 'writeoff';
     if (/return|возврат/.test(text)) return 'return';
+    if (/pick|комплект/.test(text)) return 'pick';
 
     return 'other';
 }

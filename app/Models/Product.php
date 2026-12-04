@@ -21,6 +21,7 @@ class Product extends Model
         'name',
         'slug',
         'code',
+        'onec_ref_key',
         'article',
         'minimum_stock',
         'angle',

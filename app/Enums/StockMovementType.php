@@ -10,6 +10,7 @@ enum StockMovementType: string
     case RETURN = 'return';
     case INVENTORY = 'inventory';
     case SALE = 'sale';
+    case PICK = 'pick';
 
     public function label(): string
     {
@@ -20,6 +21,7 @@ enum StockMovementType: string
             self::RETURN => 'Возврат',
             self::INVENTORY => 'Корректировка инвентаризации',
             self::SALE => 'Продажа',
+            self::PICK => 'Комплектация',
         };
     }
 }

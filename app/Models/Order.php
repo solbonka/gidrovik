@@ -25,12 +25,18 @@ class Order extends Model
         'comment',
         'total_amount',
         'status',
+        'onec_guid',
+        'onec_doc_number',
+        'onec_exported_at',
+        'stock_deducted_at',
         'user_id',
     ];
 
     protected $casts = [
         'total_amount' => 'decimal:2',
         'status' => OrderStatus::class,
+        'onec_exported_at' => 'datetime',
+        'stock_deducted_at' => 'datetime',
     ];
 
     protected static function boot(): void
@@ -59,6 +65,7 @@ class Order extends Model
         return sprintf('ORD-%s-%05d', $year, $nextNumber);
     }
 
+    /** @return HasMany<OrderItem, $this> */
     public function items(): HasMany
     {
         return $this->hasMany(OrderItem::class);

@@ -9,6 +9,7 @@ use App\Http\Controllers\Admin\DashboardController;
 use App\Http\Controllers\Admin\DiameterController;
 use App\Http\Controllers\Admin\LocationController;
 use App\Http\Controllers\Admin\ManufacturerController;
+use App\Http\Controllers\Admin\OneCController;
 use App\Http\Controllers\Admin\OrderController as AdminOrderController;
 use App\Http\Controllers\Admin\ProductController;
 use App\Http\Controllers\Admin\ProductCreateController;
@@ -254,12 +255,16 @@ Route::middleware(['auth', 'verified', 'employee'])
             Route::post('/stock/operation', [StockOperationApiController::class, 'execute'])->name('stock.operation.execute');
             Route::get('/locations/{location}/products', [StockOperationApiController::class, 'currentLocationProducts'])->name('locations.products.api');
             Route::get('/products/{product}/locations', [StockOperationApiController::class, 'productLocation'])->name('products.locations.api');
+            Route::get('/stock/warehouse-balance', [StockOperationApiController::class, 'warehouseBalance'])->name('stock.warehouse-balance.api');
 
             // Inventory API endpoint
             Route::get('/stock/inventory/current', [StockInventoryController::class, 'current'])->name('stock.inventory.current.api');
 
             Route::get('/stock', [StockBalanceController::class, 'index'])
                 ->name('stock.index');
+
+            Route::get('/stock/warehouse-deficit', [StockBalanceController::class, 'warehouseDeficit'])
+                ->name('stock.warehouse-deficit');
 
             Route::get('/stock/movements', [
                 StockMovementController::class,
@@ -367,6 +372,36 @@ Route::middleware(['auth', 'verified', 'employee'])
                 ->name('users.employee.toggle');
         });
 
+        // 1С обмен (импорт номенклатуры/цен/продаж, выгрузка заказов)
+        Route::middleware('permission:catalog.manage')->group(function () {
+            Route::get('/onec', [OneCController::class, 'index'])
+                ->name('onec.index');
+
+            Route::post('/onec/import', [OneCController::class, 'import'])
+                ->name('onec.import');
+
+            Route::post('/onec/export', [OneCController::class, 'export'])
+                ->name('onec.export');
+
+            Route::post('/onec/sales-import', [OneCController::class, 'salesImport'])
+                ->name('onec.sales-import');
+
+            Route::get('/onec/sales', [OneCController::class, 'sales'])
+                ->name('onec.sales');
+
+            Route::post('/onec/sales/{doc}/consume-length', [OneCController::class, 'consumeSaleLength'])
+                ->name('onec.sales.consume-length');
+
+            Route::post('/onec/sales/{doc}/pick', [OneCController::class, 'pickSaleItem'])
+                ->name('onec.sales.pick');
+
+            Route::get('/onec/lookup', [OneCController::class, 'lookup'])
+                ->name('onec.lookup');
+
+            Route::get('/onec/status', [OneCController::class, 'status'])
+                ->name('onec.status');
+        });
+
         // Orders
         Route::middleware('permission:orders.manage')->group(function () {
             Route::get('/orders', [AdminOrderController::class, 'index'])
@@ -374,6 +409,9 @@ Route::middleware(['auth', 'verified', 'employee'])
 
             Route::get('/orders/{order}', [AdminOrderController::class, 'show'])
                 ->name('orders.show');
+
+            Route::post('/orders/{order}/pick', [AdminOrderController::class, 'pick'])
+                ->name('orders.pick');
 
             Route::put('/orders/{order}/status', [AdminOrderController::class, 'updateStatus'])
                 ->name('orders.status.update');
