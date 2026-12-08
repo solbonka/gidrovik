@@ -46,6 +46,7 @@ interface ProgressInfo {
     loaded?: number;
     processed?: number;
     total?: number;
+    stats?: Record<string, number>;
     updated_at?: string | null;
 }
 
@@ -563,6 +564,16 @@ onBeforeUnmount(stopPolling);
                     class="h-full rounded-full bg-primary transition-all"
                     :style="{ width: `${progressPercent}%` }"
                 />
+            </div>
+
+            <div
+                v-if="activeProgress?.stats && runningRun.type === 'import'"
+                class="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground"
+            >
+                <span>Совпало: {{ fmt((activeProgress.stats.matched_ref ?? 0) + (activeProgress.stats.matched_code ?? 0) + (activeProgress.stats.matched_article ?? 0)) }}</span>
+                <span>Создано: {{ fmt(activeProgress.stats.created) }}</span>
+                <span>Цены обновлены: {{ fmt(activeProgress.stats.prices_updated) }}</span>
+                <span>Не найдено: {{ fmt(activeProgress.stats.unmatched) }}</span>
             </div>
         </div>
 

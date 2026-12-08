@@ -5,6 +5,7 @@ namespace App\Console\Commands;
 use App\Models\Product;
 use App\Services\OneC\OneCClient;
 use Illuminate\Console\Command;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -33,7 +34,7 @@ class OneCImport extends Command
 
         $this->info("Загрузка номенклатуры из {$entity}...");
 
-        $this->reportProgress('nomenclature', 0);
+        $this->reportProgress('nomenclature', ['loaded' => 0]);
 
         $query = $this->listQuery('onec.nomenclature_select', 'onec.nomenclature_orderby');
         $bar = $this->output->createProgressBar();
@@ -45,7 +46,7 @@ class OneCImport extends Command
             $items = $client->getAll($entity, $query, 200, function (int $count) use ($bar, &$loaded): void {
                 $bar->advance($count - $loaded);
                 $loaded = $count;
-                $this->reportProgress('nomenclature', $count);
+                $this->reportProgress('nomenclature', ['loaded' => $count]);
             });
         } catch (\Throwable $e) {
             $bar->finish();
@@ -57,8 +58,6 @@ class OneCImport extends Command
 
         $bar->finish();
         $this->newLine();
-
-        $this->reportProgress('matching', 0);
 
         // Страховка от дублей при нестабильной пагинации 1С
         $before = count($items);
@@ -72,6 +71,16 @@ class OneCImport extends Command
 
         // Цены: ref_key номенклатуры => цена
         $prices = $this->loadPrices($client);
+
+        $itemsTotal = count($items);
+        $this->reportProgress('matching', ['processed' => 0, 'total' => $itemsTotal]);
+
+        // Товары и индексы для матчинга в памяти — без SELECT на каждую строку
+        $products = Product::query()->get()->keyBy('id');
+        $byRef = $this->buildLookup($products, 'onec_ref_key');
+        $byCode = $this->buildLookup($products, 'code');
+        $byArticle = $this->buildLookup($products, 'article');
+        $processed = 0;
 
         $stats = [
             'matched_ref' => 0,
@@ -98,8 +107,16 @@ class OneCImport extends Command
             true
         );
 
-        DB::transaction(function () use ($items, $prices, $fields, $syncNames, $createNew, $dryRun, &$usedSlugs, &$stats): void {
+        // Отложенные записи: обновления и создания копятся и пишутся чанками в конце —
+        // тысячи round-trip'ов до удалённой БД заменяются десятками upsert/insert.
+        $pendingUpdates = [];
+        $fakeIdSeq = 0;
+
+        // Цикл матчинга не пишет в БД — без транзакции, чтобы прогресс
+        // в кэше коммитился сразу и был виден в админке в реальном времени.
+        (function () use ($items, $itemsTotal, $prices, $fields, $syncNames, $createNew, $dryRun, &$usedSlugs, &$stats, $products, &$byRef, &$byCode, &$byArticle, &$processed, &$pendingUpdates, &$fakeIdSeq): void {
             foreach ($items as $row) {
+                $processed++;
                 $refKey = $this->str($row[$fields['ref_key'] ?? 'Ref_Key'] ?? null);
                 $name = $this->str($row[$fields['name'] ?? 'Description'] ?? null);
                 $code = $this->str($row[$fields['code'] ?? 'Code'] ?? null);
@@ -121,7 +138,8 @@ class OneCImport extends Command
                     continue;
                 }
 
-                $product = $this->matchProduct($refKey, $code, $article, $stats);
+                $productId = $this->matchProductId($refKey, $code, $article, $stats, $byRef, $byCode, $byArticle);
+                $product = $productId !== null ? $products->get($productId) : null;
 
                 if ($product === null) {
                     if (! $createNew) {
@@ -161,7 +179,12 @@ class OneCImport extends Command
                     ];
 
                     if (! $dryRun) {
-                        Product::query()->create($attributes);
+                        // Несохранённая модель с фиктивным отрицательным id в коллекции:
+                        // последующие строки смогут сматчиться и долить атрибуты до flush'а.
+                        $fakeId = --$fakeIdSeq;
+                        $unsaved = new Product($attributes);
+                        $products->put($fakeId, $unsaved);
+                        $this->registerLookupKeys($refKey, $code, $article, $fakeId, $byRef, $byCode, $byArticle);
                     }
 
                     $stats['created']++;
@@ -198,10 +221,42 @@ class OneCImport extends Command
                 }
 
                 if ($update !== [] && ! $dryRun) {
-                    $product->update($update);
+                    $changedKeys = [];
+                    foreach (['onec_ref_key', 'code', 'article'] as $keyField) {
+                        if (array_key_exists($keyField, $update)) {
+                            $changedKeys[$keyField] = $product->{$keyField};
+                        }
+                    }
+
+                    // Обновляем атрибуты в памяти (модель может быть ещё не сохранена)
+                    // и откладываем запись в БД до bulk-flush после цикла.
+                    $product->fill($update);
+
+                    if ($product->exists) {
+                        $pendingUpdates[$product->id] = array_merge($pendingUpdates[$product->id] ?? [], $update);
+                    }
+
+                    // Держим in-memory индексы в актуальном состоянии
+                    foreach ($changedKeys as $keyField => $oldValue) {
+                        $newValue = $product->{$keyField};
+                        $this->reindexLookup($keyField, $oldValue, $newValue, $productId, $byRef, $byCode, $byArticle);
+                    }
+                }
+
+                if ($processed % 200 === 0) {
+                    $this->reportProgress('matching', [
+                        'processed' => $processed,
+                        'total' => $itemsTotal,
+                        'stats' => $stats,
+                    ]);
                 }
             }
-        });
+
+            if (! $dryRun) {
+                // Сами записи — одной транзакцией, чтобы не было частичного импорта.
+                DB::transaction(fn () => $this->flushPendingWrites($products, $pendingUpdates));
+            }
+        })();
 
         $this->newLine();
         $this->info('Итоги импорта:');
@@ -243,25 +298,26 @@ class OneCImport extends Command
 
         // Статистика для админки (OneCController::status)
         Cache::put('onec.stats.import', $stats, now()->addDay());
-        Cache::put('onec.progress.import', [
-            'stage' => 'done',
-            'loaded' => count($items),
-            'updated_at' => now()->toIso8601String(),
-        ], now()->addDay());
+        $this->reportProgress('done', [
+            'processed' => $itemsTotal,
+            'total' => $itemsTotal,
+            'loaded' => $itemsTotal,
+        ]);
 
         return self::SUCCESS;
     }
 
     /**
      * Прогресс выгрузки для админки (читается через OneCController::status).
+     *
+     * @param  array<string, mixed>  $data
      */
-    private function reportProgress(string $stage, int $loaded): void
+    private function reportProgress(string $stage, array $data = []): void
     {
-        Cache::put('onec.progress.import', [
+        Cache::put('onec.progress.import', array_merge($data, [
             'stage' => $stage,
-            'loaded' => $loaded,
             'updated_at' => now()->toIso8601String(),
-        ], now()->addDay());
+        ]), now()->addDay());
     }
 
     /**
@@ -285,7 +341,7 @@ class OneCImport extends Command
 
         $this->info("Загрузка цен из {$entity}...");
 
-        $this->reportProgress('prices', 0);
+        $this->reportProgress('prices', ['loaded' => 0]);
 
         $bar = $this->output->createProgressBar();
         $bar->setFormat(' %current% записей регистра %elapsed:6s%');
@@ -300,7 +356,7 @@ class OneCImport extends Command
                 function (int $count) use ($bar, &$loaded): void {
                     $bar->advance($count - $loaded);
                     $loaded = $count;
-                    $this->reportProgress('prices', $count);
+                    $this->reportProgress('prices', ['loaded' => $count]);
                 }
             );
         } catch (\Throwable $e) {
@@ -374,40 +430,155 @@ class OneCImport extends Command
     }
 
     /**
-     * Матчит товар 1С с товаром сайта: Ref_Key -> code -> article.
+     * Строит индекс «значение поля => id товара» (первое вхождение, как first()).
      *
-     * @param  array<string, int>  $stats
+     * @param  Collection<int, Product>  $products
+     * @return array<string, int>
      */
-    private function matchProduct(?string $refKey, ?string $code, ?string $article, array &$stats): ?Product
+    private function buildLookup($products, string $field): array
+    {
+        $map = [];
+
+        foreach ($products as $product) {
+            $value = $product->{$field};
+
+            if (is_string($value) && $value !== '' && ! isset($map[$value])) {
+                $map[$value] = $product->id;
+            }
+        }
+
+        return $map;
+    }
+
+    /**
+     * Регистрирует ключи товара в in-memory индексах по явному id
+     * (id может быть фиктивным отрицательным для ещё не сохранённых товаров).
+     *
+     * @param  array<string, int>  $byRef
+     * @param  array<string, int>  $byCode
+     * @param  array<string, int>  $byArticle
+     */
+    private function registerLookupKeys(?string $refKey, ?string $code, ?string $article, int $id, array &$byRef, array &$byCode, array &$byArticle): void
     {
         if ($refKey !== null && $refKey !== '') {
-            $product = Product::query()->where('onec_ref_key', $refKey)->first();
-
-            if ($product !== null) {
-                $stats['matched_ref']++;
-
-                return $product;
-            }
+            $byRef[$refKey] = $id;
         }
-
         if ($code !== null && $code !== '') {
-            $product = Product::query()->where('code', $code)->first();
+            $byCode[$code] = $id;
+        }
+        if ($article !== null && $article !== '') {
+            $byArticle[$article] = $id;
+        }
+    }
 
-            if ($product !== null) {
-                $stats['matched_code']++;
+    /**
+     * Пишет отложенные обновления и создания chunked-запросами.
+     *
+     * @param  Collection<int, Product>  $products
+     * @param  array<int, array<string, mixed>>  $pendingUpdates
+     */
+    private function flushPendingWrites(Collection $products, array $pendingUpdates): void
+    {
+        $now = now();
 
-                return $product;
+        // Обновления существующих товаров — один upsert на чанк.
+        // Строки нормализованы к полному набору колонок, чтобы upsert не затирал
+        // поля, которых не было в конкретном $update.
+        $updateColumns = ['onec_ref_key', 'retail_price', 'name', 'slug', 'code', 'article'];
+        $updateRows = [];
+
+        foreach (array_keys($pendingUpdates) as $id) {
+            $product = $products->get($id);
+
+            if (! $product instanceof Product || ! $product->exists) {
+                continue;
             }
+
+            $row = ['id' => $id, 'updated_at' => $now];
+
+            foreach ($updateColumns as $column) {
+                $row[$column] = $product->getAttribute($column);
+            }
+
+            $updateRows[] = $row;
         }
 
-        if ($article !== null && $article !== '') {
-            $product = Product::query()->where('article', $article)->first();
+        foreach (array_chunk($updateRows, 500) as $chunk) {
+            Product::query()->upsert($chunk, ['id'], array_merge($updateColumns, ['updated_at']));
+        }
 
-            if ($product !== null) {
-                $stats['matched_article']++;
+        // Новые товары — insert чанками. Модели в $products с exists=false
+        // уже содержат финальные атрибуты (включая долитые последующими строками).
+        $createRows = [];
 
-                return $product;
+        foreach ($products as $product) {
+            if (! $product instanceof Product || $product->exists) {
+                continue;
             }
+
+            $createRows[] = $product->getAttributes() + [
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+        }
+
+        foreach (array_chunk($createRows, 500) as $chunk) {
+            Product::query()->insert($chunk);
+        }
+    }
+
+    /**
+     * Обновляет индекс после смены ключевого поля у товара.
+     *
+     * @param  array<string, int>  $byRef
+     * @param  array<string, int>  $byCode
+     * @param  array<string, int>  $byArticle
+     */
+    private function reindexLookup(string $field, mixed $oldValue, mixed $newValue, int $productId, array &$byRef, array &$byCode, array &$byArticle): void
+    {
+        if ($field === 'onec_ref_key') {
+            $map = &$byRef;
+        } elseif ($field === 'code') {
+            $map = &$byCode;
+        } else {
+            $map = &$byArticle;
+        }
+
+        if (is_string($oldValue) && $oldValue !== '' && ($map[$oldValue] ?? null) === $productId) {
+            unset($map[$oldValue]);
+        }
+
+        if (is_string($newValue) && $newValue !== '') {
+            $map[$newValue] = $productId;
+        }
+    }
+
+    /**
+     * Матчит товар 1С с товаром сайта по in-memory индексам: Ref_Key -> code -> article.
+     *
+     * @param  array<string, int>  $stats
+     * @param  array<string, int>  $byRef
+     * @param  array<string, int>  $byCode
+     * @param  array<string, int>  $byArticle
+     */
+    private function matchProductId(?string $refKey, ?string $code, ?string $article, array &$stats, array $byRef, array $byCode, array $byArticle): ?int
+    {
+        if ($refKey !== null && $refKey !== '' && isset($byRef[$refKey])) {
+            $stats['matched_ref']++;
+
+            return $byRef[$refKey];
+        }
+
+        if ($code !== null && $code !== '' && isset($byCode[$code])) {
+            $stats['matched_code']++;
+
+            return $byCode[$code];
+        }
+
+        if ($article !== null && $article !== '' && isset($byArticle[$article])) {
+            $stats['matched_article']++;
+
+            return $byArticle[$article];
         }
 
         return null;
