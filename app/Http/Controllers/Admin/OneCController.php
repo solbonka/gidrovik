@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Enums\OrderStatus;
 use App\Enums\ProductSegmentStatus;
+use App\Enums\StockMovementType;
 use App\Http\Controllers\Controller;
 use App\Models\Location;
 use App\Models\OneCRun;
@@ -398,10 +399,16 @@ class OneCController extends Controller
             })->values();
         }
 
-        // Ячейки продающего склада для списанных quantity-позиций — комплектация
-        $saleWarehouseId = app(OrderStockService::class)->saleWarehouseId();
+        // Ячейки приоритетных складов продаж для списанных quantity-позиций —
+        // комплектация. Сначала склады в порядке приоритета списания.
+        $orderStockService = app(OrderStockService::class);
+        $saleWarehouseId = $orderStockService->saleWarehouseId();
+        $priorityWarehouseIds = $orderStockService->saleWarehouseIds();
+        $priorityWarehouseIds = $priorityWarehouseIds === [] && $saleWarehouseId !== null
+            ? [$saleWarehouseId]
+            : $priorityWarehouseIds;
 
-        if ($saleWarehouseId !== null) {
+        if ($priorityWarehouseIds !== []) {
             $pickedProductIds = [];
 
             foreach ($groups as $group) {
@@ -424,9 +431,17 @@ class OneCController extends Controller
                 : DB::table('product_location')
                     ->join('locations', 'product_location.location_id', '=', 'locations.id')
                     ->join('racks', 'locations.rack_id', '=', 'racks.id')
+                    ->join('warehouses', 'racks.warehouse_id', '=', 'warehouses.id')
                     ->whereIn('product_location.product_id', $pickedProductIds)
-                    ->where('racks.warehouse_id', $saleWarehouseId)
                     ->where('product_location.quantity', '>', 0)
+                    ->whereIn('racks.warehouse_id', $priorityWarehouseIds)
+                    ->whereNull('racks.archived_at')
+                    ->orderByRaw(
+                        'CASE WHEN racks.warehouse_id = ? THEN 0 ELSE 1 END',
+                        [$saleWarehouseId ?? 0],
+                    )
+                    ->orderBy('warehouses.name')
+                    ->orderBy('racks.code')
                     ->orderBy('locations.number')
                     ->get([
                         'product_location.product_id',
@@ -434,14 +449,16 @@ class OneCController extends Controller
                         'product_location.quantity',
                         'locations.number',
                         'racks.code as rack_code',
+                        'racks.warehouse_id',
+                        'warehouses.name as warehouse_name',
                     ])
                     ->groupBy('product_id');
 
             if ($cellsByProduct->isNotEmpty()) {
-                $groups = $groups->map(function (array $group) use ($cellsByProduct): array {
+                $groups = $groups->map(function (array $group) use ($cellsByProduct, $saleWarehouseId): array {
                     /** @var Collection<int, array<string, mixed>> $docs */
                     $docs = $group['docs'];
-                    $group['docs'] = $docs->map(function (array $doc) use ($cellsByProduct): array {
+                    $group['docs'] = $docs->map(function (array $doc) use ($cellsByProduct, $saleWarehouseId): array {
                         foreach ($doc['stats']['items'] ?? [] as $itemIndex => $item) {
                             if (! is_array($item)
                                 || ($item['result'] ?? null) !== 'deducted'
@@ -455,6 +472,9 @@ class OneCController extends Controller
                                     'id' => (int) $cell->location_id,
                                     'code' => trim(($cell->rack_code ?? '').'-'.$cell->number, '-'),
                                     'quantity' => (float) $cell->quantity,
+                                    'warehouse_id' => (int) $cell->warehouse_id,
+                                    'warehouse' => $cell->warehouse_name,
+                                    'is_sale_warehouse' => (int) $cell->warehouse_id === $saleWarehouseId,
                                 ])
                                 ->values()
                                 ->all();
@@ -609,13 +629,8 @@ class OneCController extends Controller
 
         $saleWarehouseId = $orderStock->saleWarehouseId();
 
-        $locationWarehouseId = Location::query()
-            ->join('racks', 'locations.rack_id', '=', 'racks.id')
-            ->where('locations.id', (int) $validated['location_id'])
-            ->value('racks.warehouse_id');
-
-        if ($saleWarehouseId === null || (int) $locationWarehouseId !== $saleWarehouseId) {
-            return back()->with('error', 'Списывать можно только с ячеек продающего склада.');
+        if ($saleWarehouseId === null) {
+            return back()->with('error', 'Не настроен склад продаж (ONEC_SALE_WAREHOUSE_ID).');
         }
 
         // Нельзя укомплектовать больше проданного по документу
@@ -628,20 +643,220 @@ class OneCController extends Controller
 
         $comment = 'Комплектация продажи 1С'.($doc->doc_number ? ' №'.$doc->doc_number : '');
 
-        $stockMovements->pickFromLocation(
+        // Разбивка списания по складам и уже укомплектованное —
+        // для корректной компенсации балансов при подборе с чужого склада
+        $deductedMap = $orderStock->deductedWarehousesMap($item);
+        $pickedCells = (array) ($item['picked_cells'] ?? []);
+
+        $locationIds = collect($pickedCells)
+            ->pluck('location_id')
+            ->map(fn ($id) => (int) $id)
+            ->filter()
+            ->unique()
+            ->all();
+
+        $locationWarehouses = $locationIds === []
+            ? collect()
+            : DB::table('locations')
+                ->join('racks', 'locations.rack_id', '=', 'racks.id')
+                ->whereIn('locations.id', $locationIds)
+                ->pluck('racks.warehouse_id', 'locations.id');
+
+        $pickedMap = [];
+        $creditedMap = [];
+
+        foreach ($pickedCells as $cell) {
+            if (! is_array($cell)) {
+                continue;
+            }
+
+            $warehouseId = $locationWarehouses[$cell['location_id'] ?? 0] ?? null;
+            $cellQty = $cell['quantity'] ?? null;
+
+            if ($warehouseId !== null && is_numeric($cellQty)) {
+                $pickedMap[(int) $warehouseId] = ($pickedMap[(int) $warehouseId] ?? 0) + (float) $cellQty;
+            }
+        }
+
+        foreach ((array) ($item['credited_warehouses'] ?? []) as $warehouseId => $qty) {
+            if (is_numeric($warehouseId) && is_numeric($qty)) {
+                $creditedMap[(int) $warehouseId] = ($creditedMap[(int) $warehouseId] ?? 0) + (float) $qty;
+            }
+        }
+
+        // Компенсированные долги считаем исполненными наравне с подобранным
+        foreach ($creditedMap as $warehouseId => $qty) {
+            $pickedMap[$warehouseId] = ($pickedMap[$warehouseId] ?? 0) + $qty;
+        }
+
+        $creditedThisPick = null;
+
+        $stockMovements->pickForSale(
             $product->id,
             (int) $validated['location_id'],
             (string) $validated['quantity'],
             $comment,
             $request->user()?->id,
+            $deductedMap,
+            $pickedMap,
+            $orderStock->saleWarehouseIds(),
+            $creditedThisPick,
         );
 
+        if ($creditedThisPick !== null) {
+            $existing = (array) ($items[$validated['item_index']]['credited_warehouses'] ?? []);
+
+            foreach ($creditedThisPick as $warehouseId => $qty) {
+                $existing[$warehouseId] = ($existing[$warehouseId] ?? 0) + (float) $qty;
+            }
+
+            $items[$validated['item_index']]['credited_warehouses'] = $existing;
+        }
+
         $items[$validated['item_index']]['picked_qty'] = $pickedQty + (float) $validated['quantity'];
+
+        // Фиксируем ячейку для сторно при отмене документа
+        $pickedCells = $items[$validated['item_index']]['picked_cells'] ?? [];
+        $pickedCells[] = [
+            'location_id' => (int) $validated['location_id'],
+            'quantity' => (float) $validated['quantity'],
+        ];
+        $items[$validated['item_index']]['picked_cells'] = $pickedCells;
         $stats['items'] = $items;
         $doc->stats = $stats;
         $doc->save();
 
         return back()->with('success', 'Товар списан с ячейки по документу 1С.');
+    }
+
+    /**
+     * Пометка quantity-позиции как уже укомплектованной вне системы:
+     * товар списан отдельно и отдан клиенту — списывать с ячеек не нужно.
+     *
+     * Импорт уже уменьшил баланс склада на полное количество позиции,
+     * поэтому неукомплектованный остаток (продано минус подобранное
+     * с ячеек) возвращается на баланс склада — иначе товар списался бы
+     * дважды. Факт возврата сохраняется в stats (balance_returned_qty),
+     * чтобы сторно документа не вернуло его повторно.
+     */
+    public function markSaleItemPicked(
+        Request $request,
+        OneCSaleDoc $doc,
+        OrderStockService $orderStock,
+        StockMovementService $stockMovements,
+    ): RedirectResponse {
+        $validated = $request->validate([
+            'item_index' => ['required', 'integer', 'min:0'],
+        ]);
+
+        $stats = $doc->stats ?? [];
+        $items = $stats['items'] ?? [];
+        $item = $items[$validated['item_index']] ?? null;
+
+        if (! is_array($item) || ($item['result'] ?? null) !== 'deducted' || empty($item['product_id'])) {
+            return back()->with('error', 'Позиция не найдена или не списана.');
+        }
+
+        $product = Product::query()->findOrFail((int) $item['product_id']);
+
+        if ($product->usesLengthStock()) {
+            return back()->with('error', 'Товар с учётом по длине списывается через отрезки.');
+        }
+
+        $soldQty = (float) ($item['quantity'] ?? 0);
+        $pickedQty = (float) ($item['picked_qty'] ?? 0);
+        $returnedQty = (float) ($item['balance_returned_qty'] ?? 0);
+
+        if ($soldQty <= 0) {
+            return back()->with('error', 'Некорректное количество в документе.');
+        }
+
+        // Неукомплектованный остаток за вычетом уже возвращённого на баланс
+        $toReturn = round(max(0.0, $soldQty - $pickedQty - $returnedQty), 3);
+
+        if ($toReturn > 0) {
+            // Возврат распределяем по складам списания в порядке приоритета,
+            // не превышая остаток долга по каждому складу
+            $deductedMap = $orderStock->deductedWarehousesMap($item);
+            $returnedMap = $orderStock->returnedWarehousesMap($item, $deductedMap);
+            $orderedIds = $orderStock->saleWarehouseIds();
+            $keys = array_values(array_unique(array_merge(
+                array_intersect($orderedIds, array_keys($deductedMap)),
+                array_diff(array_keys($deductedMap), $orderedIds),
+            )));
+
+            $remaining = (string) $toReturn;
+            $credited = [];
+
+            foreach ($keys as $warehouseId) {
+                if (bccomp($remaining, '0', 3) <= 0) {
+                    break;
+                }
+
+                $cap = bcsub(
+                    (string) ($deductedMap[$warehouseId] ?? '0'),
+                    (string) ($returnedMap[$warehouseId] ?? '0'),
+                    3,
+                );
+
+                if (bccomp($cap, '0', 3) <= 0) {
+                    continue;
+                }
+
+                $take = bccomp($cap, $remaining, 3) >= 0 ? $remaining : $cap;
+                $credited[$warehouseId] = $take;
+                $remaining = bcsub($remaining, $take, 3);
+            }
+
+            // Остаток (если дедакшн не покрыл) — на основной склад продаж
+            if (bccomp($remaining, '0', 3) > 0) {
+                $primaryId = $orderStock->saleWarehouseId();
+
+                if ($primaryId === null) {
+                    return back()->with('error', 'Не настроен склад продаж (ONEC_SALE_WAREHOUSE_ID).');
+                }
+
+                $credited[$primaryId] = bcadd(
+                    (string) ($credited[$primaryId] ?? '0'),
+                    $remaining,
+                    3,
+                );
+            }
+
+            $comment = 'Уже укомплектовано по продаже 1С'.($doc->doc_number ? ' №'.$doc->doc_number : '');
+            $userId = $request->user()?->id;
+
+            foreach ($credited as $warehouseId => $qty) {
+                $stockMovements->warehouseMovement(
+                    $product->id,
+                    (int) $warehouseId,
+                    (string) $qty,
+                    StockMovementType::RETURN,
+                    $comment,
+                    $userId,
+                );
+            }
+
+            $existingReturned = (array) ($items[$validated['item_index']]['balance_returned_warehouses'] ?? []);
+
+            foreach ($credited as $warehouseId => $qty) {
+                $existingReturned[$warehouseId] = bcadd(
+                    (string) ($existingReturned[$warehouseId] ?? '0'),
+                    (string) $qty,
+                    3,
+                );
+            }
+
+            $items[$validated['item_index']]['balance_returned_warehouses'] = $existingReturned;
+            $items[$validated['item_index']]['balance_returned_qty'] = $returnedQty + $toReturn;
+        }
+
+        $items[$validated['item_index']]['picked_qty'] = $soldQty;
+        $stats['items'] = $items;
+        $doc->stats = $stats;
+        $doc->save();
+
+        return back()->with('success', 'Позиция отмечена как уже укомплектованная.');
     }
 
     /**

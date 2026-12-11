@@ -312,6 +312,7 @@ class ProductController extends Controller
             ];
 
             $allLocations = Location::query()
+                ->selectable()
                 ->with('rack:id,code,name')
                 ->orderBy('rack_id')
                 ->orderBy('number')

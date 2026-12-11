@@ -1126,6 +1126,213 @@ class ProductSegmentService
     }
 
     /**
+     * Списание длины с отрезков: можно списать часть куска.
+     * Исходный отрезок уменьшается до списываемой части и уходит в scrap,
+     * остаток сохраняется новым отрезком в исходном статусе
+     * (как при резке под заказ). Если списывается весь отрезок —
+     * он просто переводится в scrapped.
+     *
+     * @param  list<array{segment_id?: int|string|null, length_mm?: mixed}>  $items
+     * @return list<StockMovement> По одному движению на каждую исходную ячейку
+     */
+    public function writeOffSegmentParts(
+        int $productId,
+        array $items,
+        ?string $comment,
+        ?int $userId,
+    ): array {
+        return DB::transaction(function () use (
+            $productId,
+            $items,
+            $comment,
+            $userId,
+        ): array {
+            $product = Product::query()
+                ->whereKey($productId)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if (! $product->usesLengthStock()) {
+                throw ValidationException::withMessages([
+                    'product_id' => 'Товар не использует учёт по отрезкам.',
+                ]);
+            }
+
+            $scrapBySegment = [];
+
+            foreach ($items as $index => $item) {
+                $segmentId = (int) ($item['segment_id'] ?? 0);
+
+                if ($segmentId <= 0) {
+                    throw ValidationException::withMessages([
+                        "items.{$index}.segment_id" => 'Выберите отрезок.',
+                    ]);
+                }
+
+                if (isset($scrapBySegment[$segmentId])) {
+                    throw ValidationException::withMessages([
+                        "items.{$index}.segment_id" => 'Отрезок выбран дважды.',
+                    ]);
+                }
+
+                $scrapBySegment[$segmentId] = $this->normalizeLengthMm(
+                    $item['length_mm'] ?? null,
+                    "items.{$index}.length_mm",
+                );
+            }
+
+            if ($scrapBySegment === []) {
+                throw ValidationException::withMessages([
+                    'items' => 'Выберите хотя бы один отрезок.',
+                ]);
+            }
+
+            $segments = ProductSegment::query()
+                ->where('product_id', $product->id)
+                ->whereIn('id', array_keys($scrapBySegment))
+                ->lockForUpdate()
+                ->get()
+                ->keyBy('id');
+
+            if ($segments->count() !== count($scrapBySegment)) {
+                throw ValidationException::withMessages([
+                    'items' => 'Часть выбранных отрезков не найдена.',
+                ]);
+            }
+
+            $plan = [];
+            $scrapByLocation = [];
+
+            foreach ($scrapBySegment as $segmentId => $scrapMm) {
+                /** @var ProductSegment $segment */
+                $segment = $segments->get($segmentId);
+
+                if ($segment->status === ProductSegmentStatus::RESERVED) {
+                    throw ValidationException::withMessages([
+                        'items' => "Отрезок #{$segment->id} зарезервирован под заказ и не может быть списан.",
+                    ]);
+                }
+
+                if (! $segment->status->countsInStock()) {
+                    throw ValidationException::withMessages([
+                        'items' => "Отрезок #{$segment->id} в статусе «{$segment->status->label()}» не может быть списан.",
+                    ]);
+                }
+
+                $segmentLengthMm = (string) $segment->length_mm;
+
+                if (bccomp($scrapMm, $segmentLengthMm, 3) > 0) {
+                    throw ValidationException::withMessages([
+                        'items' => "Отрезок #{$segment->id} короче списываемой длины ({$segmentLengthMm} мм).",
+                    ]);
+                }
+
+                $plan[$segment->id] = [
+                    'segment' => $segment,
+                    'status' => $segment->status,
+                    'scrap_mm' => $scrapMm,
+                    'remainder_mm' => bcsub($segmentLengthMm, $scrapMm, 3),
+                ];
+
+                $locationId = (int) $segment->location_id;
+                $scrapByLocation[$locationId] = bcadd(
+                    $scrapByLocation[$locationId] ?? '0',
+                    $scrapMm,
+                    3,
+                );
+            }
+
+            $movements = [];
+
+            foreach ($scrapByLocation as $locationId => $totalMm) {
+                $movements[$locationId] = StockMovement::query()->create([
+                    'product_id' => $product->id,
+                    'from_location_id' => $locationId,
+                    'to_location_id' => null,
+                    'quantity' => bcdiv($totalMm, '1000', 3),
+                    'type' => StockMovementType::WRITE_OFF,
+                    'comment' => $comment,
+                    'user_id' => $userId,
+                ]);
+            }
+
+            $affectedLocations = [];
+
+            foreach ($plan as $entry) {
+                /** @var ProductSegment $segment */
+                $segment = $entry['segment'];
+                $locationId = (int) $segment->location_id;
+                $movement = $movements[$locationId];
+                $remainderMm = $entry['remainder_mm'];
+
+                if (bccomp($remainderMm, '0', 3) === 0) {
+                    $segment->update(['status' => ProductSegmentStatus::SCRAPPED]);
+
+                    SegmentMovement::query()->create([
+                        'product_segment_id' => $segment->id,
+                        'product_id' => $product->id,
+                        'type' => SegmentMovementType::WRITE_OFF,
+                        'from_location_id' => $locationId,
+                        'to_location_id' => null,
+                        'length_mm' => $segment->length_mm,
+                        'stock_movement_id' => $movement->id,
+                        'comment' => $comment,
+                        'user_id' => $userId,
+                    ]);
+                } else {
+                    $scrapMm = $entry['scrap_mm'];
+
+                    $segment->update([
+                        'length_mm' => $scrapMm,
+                        'status' => ProductSegmentStatus::SCRAPPED,
+                    ]);
+
+                    SegmentMovement::query()->create([
+                        'product_segment_id' => $segment->id,
+                        'product_id' => $product->id,
+                        'type' => SegmentMovementType::WRITE_OFF,
+                        'from_location_id' => $locationId,
+                        'to_location_id' => null,
+                        'length_mm' => $scrapMm,
+                        'stock_movement_id' => $movement->id,
+                        'comment' => $comment,
+                        'user_id' => $userId,
+                    ]);
+
+                    $remainder = ProductSegment::query()->create([
+                        'product_id' => $product->id,
+                        'location_id' => $locationId,
+                        'parent_segment_id' => $segment->id,
+                        'length_mm' => $remainderMm,
+                        'status' => $entry['status'],
+                        'stock_movement_id' => $movement->id,
+                    ]);
+
+                    SegmentMovement::query()->create([
+                        'product_segment_id' => $remainder->id,
+                        'product_id' => $product->id,
+                        'type' => SegmentMovementType::SPLIT,
+                        'from_location_id' => $locationId,
+                        'to_location_id' => $locationId,
+                        'length_mm' => $remainderMm,
+                        'stock_movement_id' => $movement->id,
+                        'comment' => "Остаток отрезка #{$segment->id}. {$comment}",
+                        'user_id' => $userId,
+                    ]);
+                }
+
+                $affectedLocations[$locationId] = true;
+            }
+
+            foreach (array_keys($affectedLocations) as $locationId) {
+                $this->syncLocationStock($product->id, (int) $locationId);
+            }
+
+            return array_values($movements);
+        }, attempts: 3);
+    }
+
+    /**
      * Инвентаризационная корректировка длины существующего отрезка.
      * Физическая длина куска может отличаться от учётной (обмер,
      * обрезка вне системы) — фиксируем разницу движением INVENTORY.

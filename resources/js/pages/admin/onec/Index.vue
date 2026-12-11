@@ -165,6 +165,7 @@ const statLabels: Record<string, string> = {
     lines_deducted: 'Списано позиций на сайте',
     lines_unmatched: 'Не найдено на сайте',
     lines_length_mode: 'Пропущено (учёт по длине)',
+    lines_picked: 'Автокомплект с ячеек',
 };
 
 function statLabel(key: string): string {

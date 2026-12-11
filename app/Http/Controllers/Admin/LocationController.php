@@ -24,6 +24,12 @@ class LocationController extends Controller
         StoreLocationRequest $request,
         Rack $rack,
     ): RedirectResponse {
+        if ($rack->isArchived()) {
+            return back()->withErrors([
+                'rack' => 'Нельзя добавить ячейку в архивный стеллаж.',
+            ]);
+        }
+
         $this->locationService->create($rack, $request->validated());
 
         return back()->with('success', 'Ячейка успешно создана.');

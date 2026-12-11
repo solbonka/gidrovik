@@ -80,6 +80,7 @@ class RackController extends Controller
                 'code' => $rack->code,
                 'name' => $rack->name,
                 'warehouse_id' => $rack->warehouse_id,
+                'is_archived' => $rack->isArchived(),
                 'locations_count' => $rack->locations_count,
                 'locations' => $rack->locations->map(function ($location) use ($locationQuantities, $rackCode) {
                     return [
@@ -100,8 +101,9 @@ class RackController extends Controller
             ->orderBy('name')
             ->get(['id', 'name']);
 
-        // Get all locations for transfer operations
+        // Get all locations for transfer operations (без архивных стеллажей)
         $allLocations = Location::query()
+            ->selectable()
             ->with('rack:id,code,name')
             ->orderBy('rack_id')
             ->orderBy('number')
@@ -174,6 +176,43 @@ class RackController extends Controller
 
         return to_route('admin.racks.index')
             ->with('success', 'Стеллаж успешно обновлён.');
+    }
+
+    /**
+     * Архивация стеллажа: прячет его ячейки из выбора при новых
+     * операциях. Нельзя архивировать стеллаж с остатками —
+     * сначала нужно переместить товар.
+     */
+    public function archive(Rack $rack): RedirectResponse
+    {
+        $locationIds = $rack->locations()->pluck('id');
+
+        $hasStock = DB::table('product_location')
+            ->whereIn('location_id', $locationIds)
+            ->where('quantity', '>', 0)
+            ->exists();
+
+        $hasSegments = DB::table('product_segments')
+            ->whereIn('location_id', $locationIds)
+            ->whereIn('status', ['available', 'reserved', 'quarantined'])
+            ->exists();
+
+        if ($hasStock || $hasSegments) {
+            return back()->withErrors([
+                'rack' => 'Нельзя архивировать стеллаж: в его ячейках есть остатки товара. Сначала переместите товар.',
+            ]);
+        }
+
+        $rack->update(['archived_at' => now()]);
+
+        return back()->with('success', 'Стеллаж перемещён в архив.');
+    }
+
+    public function unarchive(Rack $rack): RedirectResponse
+    {
+        $rack->update(['archived_at' => null]);
+
+        return back()->with('success', 'Стеллаж восстановлен из архива.');
     }
 
     public function destroy(Rack $rack): RedirectResponse

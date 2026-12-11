@@ -193,6 +193,121 @@ class ProductSegmentsTest extends TestCase
         );
     }
 
+    public function test_write_off_segment_parts_splits_segment_and_keeps_remainder(): void
+    {
+        $service = app(ProductSegmentService::class);
+
+        $service->receiptSegments(
+            $this->product->id,
+            [
+                ['location_id' => $this->locationA->id, 'length_mm' => '840'],
+            ],
+            null,
+            null,
+        );
+
+        $segment = ProductSegment::query()->sole();
+
+        $movements = $service->writeOffSegmentParts(
+            $this->product->id,
+            [
+                ['segment_id' => $segment->id, 'length_mm' => '500'],
+            ],
+            'Списание дефекта',
+            null,
+        );
+
+        $this->assertCount(1, $movements);
+        $this->assertSame(StockMovementType::WRITE_OFF, $movements[0]->type);
+        $this->assertSame('0.500', $movements[0]->quantity);
+
+        // Исходный отрезок стал списанной частью (500 мм),
+        // остаток 340 мм — новый доступный отрезок
+        $segment->refresh();
+        $this->assertSame('500.000', (string) $segment->length_mm);
+        $this->assertSame(ProductSegmentStatus::SCRAPPED, $segment->status);
+
+        $remainder = ProductSegment::query()
+            ->where('parent_segment_id', $segment->id)
+            ->sole();
+
+        $this->assertSame('340.000', (string) $remainder->length_mm);
+        $this->assertSame(ProductSegmentStatus::AVAILABLE, $remainder->status);
+        $this->assertSame($this->locationA->id, $remainder->location_id);
+
+        $stock = DB::table('product_location')
+            ->where('product_id', $this->product->id)
+            ->where('location_id', $this->locationA->id)
+            ->value('quantity');
+
+        $this->assertSame('0.340', $stock);
+    }
+
+    public function test_write_off_segment_parts_rejects_length_over_segment(): void
+    {
+        $service = app(ProductSegmentService::class);
+
+        $service->receiptSegments(
+            $this->product->id,
+            [
+                ['location_id' => $this->locationA->id, 'length_mm' => '400'],
+            ],
+            null,
+            null,
+        );
+
+        $segment = ProductSegment::query()->sole();
+
+        $this->expectException(ValidationException::class);
+
+        $service->writeOffSegmentParts(
+            $this->product->id,
+            [
+                ['segment_id' => $segment->id, 'length_mm' => '500'],
+            ],
+            null,
+            null,
+        );
+    }
+
+    public function test_write_off_segment_parts_full_length_scraps_whole_segment(): void
+    {
+        $service = app(ProductSegmentService::class);
+
+        $service->receiptSegments(
+            $this->product->id,
+            [
+                ['location_id' => $this->locationA->id, 'length_mm' => '700'],
+            ],
+            null,
+            null,
+        );
+
+        $segment = ProductSegment::query()->sole();
+
+        $service->writeOffSegmentParts(
+            $this->product->id,
+            [
+                ['segment_id' => $segment->id, 'length_mm' => '700'],
+            ],
+            null,
+            null,
+        );
+
+        $segment->refresh();
+
+        $this->assertSame('700.000', (string) $segment->length_mm);
+        $this->assertSame(ProductSegmentStatus::SCRAPPED, $segment->status);
+        $this->assertSame(1, ProductSegment::query()->count());
+
+        $stock = DB::table('product_location')
+            ->where('product_id', $this->product->id)
+            ->where('location_id', $this->locationA->id)
+            ->value('quantity');
+
+        $this->assertNull($stock);
+    }
+
     public function test_receipt_segments_rejects_non_length_product(): void
     {
         $quantityProduct = Product::query()->create([

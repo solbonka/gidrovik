@@ -212,11 +212,12 @@ class OrderController extends Controller
      * Данные складского баланса и доступных ячеек для комплектации
      * количественных позиций заказа на продающем складе.
      *
-     * @return array{warehouse_id: int, warehouse_name: ?string, items: array<int, array{balance: float, picked: float, ordered: float, cells: array<int, array{id: int, code: string, quantity: float}>}>}|null
+     * @return array{warehouse_id: int, warehouse_name: ?string, items: array<int, array{balance: float, picked: float, ordered: float, cells: array<int, array{id: int, code: string, quantity: float, warehouse_id: int, warehouse: ?string}>}>}|null
      */
     private function stockData(Order $order): ?array
     {
         $warehouseId = $this->orderStock->saleWarehouseId();
+        $warehouseIds = $this->orderStock->saleWarehouseIds();
 
         $productIds = $order->items
             ->filter(fn ($item) => ! $item->product?->usesLengthStock())
@@ -237,7 +238,9 @@ class OrderController extends Controller
         $cells = DB::table('product_location as pl')
             ->join('locations', 'pl.location_id', '=', 'locations.id')
             ->join('racks', 'locations.rack_id', '=', 'racks.id')
-            ->where('racks.warehouse_id', $warehouseId)
+            ->join('warehouses', 'racks.warehouse_id', '=', 'warehouses.id')
+            ->whereIn('racks.warehouse_id', $warehouseIds === [] ? [$warehouseId] : $warehouseIds)
+            ->whereNull('racks.archived_at')
             ->whereIn('pl.product_id', $productIds)
             ->where('pl.quantity', '>', 0)
             ->select([
@@ -246,6 +249,8 @@ class OrderController extends Controller
                 'pl.quantity',
                 'racks.code as rack_code',
                 'locations.number',
+                'racks.warehouse_id',
+                'warehouses.name as warehouse_name',
             ])
             ->get()
             ->groupBy('product_id');
@@ -279,6 +284,8 @@ class OrderController extends Controller
                         'id' => (int) $cell->location_id,
                         'code' => $cell->rack_code.'-'.$cell->number,
                         'quantity' => (float) $cell->quantity,
+                        'warehouse_id' => (int) $cell->warehouse_id,
+                        'warehouse' => $cell->warehouse_name,
                     ])->values()->all(),
                 ]];
             })->all(),
@@ -307,37 +314,117 @@ class OrderController extends Controller
         /** @var array<int, array{product_id: int, location_id: int|string, quantity: string}> $picks */
         $picks = $validated['picks'];
 
+        $warehouseIds = $this->orderStock->saleWarehouseIds();
+        $priorityIds = $warehouseIds === [] ? [$warehouseId] : $warehouseIds;
+
         $locationIds = collect($picks)
             ->pluck('location_id')
             ->map(fn ($id) => (int) $id)
             ->unique()
             ->all();
 
-        $validLocationIds = Location::query()
-            ->whereIn('id', $locationIds)
-            ->whereHas('rack', fn ($query) => $query->where('warehouse_id', $warehouseId))
-            ->pluck('id')
-            ->all();
+        $locationWarehouses = Location::query()
+            ->join('racks', 'locations.rack_id', '=', 'racks.id')
+            ->whereIn('locations.id', $locationIds)
+            ->whereIn('racks.warehouse_id', $priorityIds)
+            ->whereNull('racks.archived_at')
+            ->pluck('racks.warehouse_id', 'locations.id');
 
-        $comment = 'Комплектация '.$order->order_number;
+        // Списания и уже укомплектованное по складам — для компенсации
+        // балансов при подборе с чужого приоритетного склада
+        $productIds = collect($picks)->pluck('product_id')->map(fn ($id) => (int) $id)->unique()->all();
+        $saleComment = 'Продажа по заказу '.$order->order_number;
+        $pickComment = 'Комплектация '.$order->order_number;
 
-        DB::transaction(function () use ($picks, $validLocationIds, $stockMovements, $comment, $request): void {
+        /** @var array<int, array<int, float|int|numeric-string>> $deductedByProduct */
+        $deductedByProduct = [];
+
+        /** @var array<int, array<int, float|int|numeric-string>> $pickedByProduct */
+        $pickedByProduct = [];
+
+        foreach (DB::table('stock_movements')
+            ->where('type', StockMovementType::SALE)
+            ->where('comment', $saleComment)
+            ->whereIn('product_id', $productIds)
+            ->whereNotNull('warehouse_id')
+            ->selectRaw('product_id, warehouse_id, SUM(quantity) AS qty')
+            ->groupBy('product_id', 'warehouse_id')
+            ->get() as $row) {
+            if (! is_numeric($row->qty)) {
+                continue;
+            }
+
+            $deductedByProduct[(int) $row->product_id][(int) $row->warehouse_id] = $row->qty;
+        }
+
+        foreach (DB::table('stock_movements')
+            ->where('type', StockMovementType::PICK)
+            ->where('comment', $pickComment)
+            ->whereIn('product_id', $productIds)
+            ->whereNotNull('warehouse_id')
+            ->selectRaw('product_id, warehouse_id, SUM(quantity) AS qty')
+            ->groupBy('product_id', 'warehouse_id')
+            ->get() as $row) {
+            if (! is_numeric($row->qty)) {
+                continue;
+            }
+
+            $pickedByProduct[(int) $row->product_id][(int) $row->warehouse_id] = $row->qty;
+        }
+
+        $comment = $pickComment;
+        $userId = $request->user()?->id;
+
+        DB::transaction(function () use (
+            $picks,
+            $locationWarehouses,
+            $stockMovements,
+            $comment,
+            $userId,
+            $priorityIds,
+            $deductedByProduct,
+            &$pickedByProduct,
+        ): void {
             foreach ($picks as $pick) {
                 $locationId = (int) $pick['location_id'];
+                $sourceWarehouseId = $locationWarehouses[$locationId] ?? null;
 
-                if (! in_array($locationId, $validLocationIds, true)) {
+                if ($sourceWarehouseId === null) {
                     throw ValidationException::withMessages([
                         'picks' => 'Ячейка не принадлежит складу продаж.',
                     ]);
                 }
 
-                $stockMovements->pickFromLocation(
-                    (int) $pick['product_id'],
+                $productId = (int) $pick['product_id'];
+                $quantity = (string) $pick['quantity'];
+                $credited = null;
+
+                $stockMovements->pickForSale(
+                    $productId,
                     $locationId,
-                    (string) $pick['quantity'],
+                    $quantity,
                     $comment,
-                    $request->user()?->id,
+                    $userId,
+                    $deductedByProduct[$productId] ?? [],
+                    $pickedByProduct[$productId] ?? [],
+                    $priorityIds,
+                    $credited,
                 );
+
+                // Подобранное и компенсированные долги считаем исполненными
+                $pickedByProduct[$productId][(int) $sourceWarehouseId] = bcadd(
+                    (string) ($pickedByProduct[$productId][(int) $sourceWarehouseId] ?? '0'),
+                    $quantity,
+                    3,
+                );
+
+                foreach ((array) $credited as $warehouseId => $qty) {
+                    $pickedByProduct[$productId][(int) $warehouseId] = bcadd(
+                        (string) ($pickedByProduct[$productId][(int) $warehouseId] ?? '0'),
+                        (string) $qty,
+                        3,
+                    );
+                }
             }
         });
 

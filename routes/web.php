@@ -143,6 +143,11 @@ Route::middleware(['auth', 'verified', 'employee'])
             Route::resource('racks', RackController::class)
                 ->except(['index', 'show']);
 
+            Route::post('/racks/{rack}/archive', [RackController::class, 'archive'])
+                ->name('racks.archive');
+            Route::post('/racks/{rack}/unarchive', [RackController::class, 'unarchive'])
+                ->name('racks.unarchive');
+
             Route::scopeBindings()->group(function () {
                 Route::resource('racks.locations', LocationController::class)
                     ->only([
@@ -394,6 +399,9 @@ Route::middleware(['auth', 'verified', 'employee'])
 
             Route::post('/onec/sales/{doc}/pick', [OneCController::class, 'pickSaleItem'])
                 ->name('onec.sales.pick');
+
+            Route::post('/onec/sales/{doc}/mark-picked', [OneCController::class, 'markSaleItemPicked'])
+                ->name('onec.sales.mark-picked');
 
             Route::get('/onec/lookup', [OneCController::class, 'lookup'])
                 ->name('onec.lookup');

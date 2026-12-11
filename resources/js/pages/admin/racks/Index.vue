@@ -3,7 +3,7 @@ import { Head, Link, router } from '@inertiajs/vue3';
 import { computed, ref, watch } from 'vue';
 import type { Component } from 'vue';
 import AdminLayout from '@/layouts/AdminLayout.vue';
-import { create, destroy, edit, index } from '@/routes/admin/racks';
+import { archive, create, destroy, edit, index, unarchive } from '@/routes/admin/racks';
 import {
     destroy as destroyLocation,
     store as storeLocation,
@@ -20,6 +20,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import ProductSelect from '@/components/admin/ProductSelect.vue';
 import {
     ArrowLeft,
+    Archive,
+    ArchiveRestore,
     ChevronRight,
     ClipboardCheck,
     Grid2X2,
@@ -70,6 +72,7 @@ interface Rack {
     code: string;
     name: string | null;
     warehouse_id: number | null;
+    is_archived?: boolean;
     locations_count: number;
     locations: Location[];
 }
@@ -209,6 +212,8 @@ const operationForm = ref(emptyOperationForm());
 // Длины отрезков — в миллиметрах
 const segmentLengths = ref<string[]>(['']);
 const selectedSegmentIds = ref<number[]>([]);
+// Длина списания по каждому отрезку (мм); пусто = списать целиком
+const writeOffLengths = ref<Record<number, string>>({});
 const inventoryRows = ref<
     Array<{
         id: number;
@@ -289,6 +294,7 @@ const selectableSegments = computed(() =>
 const initSegmentForm = (): void => {
     segmentLengths.value = [''];
     selectedSegmentIds.value = [];
+    writeOffLengths.value = {};
     inventoryRows.value = (selectedCellProduct.value?.segments ?? []).map((s) => ({
         id: s.id,
         length_mm: String(s.length_mm),
@@ -487,6 +493,28 @@ const addLocation = (rack: Rack): void => {
     router.post(
         storeLocation(rack.id).url,
         { number: value },
+        {
+            preserveScroll: true,
+        },
+    );
+};
+
+/* ---------- Архивация ---------- */
+
+const archiveRack = (rack: Rack): void => {
+    router.post(
+        archive.url(rack.id),
+        {},
+        {
+            preserveScroll: true,
+        },
+    );
+};
+
+const unarchiveRack = (rack: Rack): void => {
+    router.post(
+        unarchive.url(rack.id),
+        {},
         {
             preserveScroll: true,
         },
@@ -719,14 +747,34 @@ const submitOperation = (): void => {
                 data.location_id = Number(locationId);
                 break;
             }
-            case 'write_off':
+            case 'write_off': {
                 if (selectedSegmentIds.value.length === 0) {
                     locationModal.value.operationLoading = false;
                     return;
                 }
-                data.segment_ids = selectedSegmentIds.value;
+                const items: Array<Record<string, number | string>> = [];
+                for (const id of selectedSegmentIds.value) {
+                    const segment = selectedCellProduct.value?.segments?.find(
+                        (s) => s.id === id,
+                    );
+                    const raw = String(writeOffLengths.value[id] ?? '').trim();
+                    // Пустое поле — списать отрезок целиком
+                    const lengthMm = raw === '' ? segment?.length_mm : Number(raw);
+                    if (
+                        !Number.isFinite(lengthMm) ||
+                        (lengthMm as number) <= 0 ||
+                        (segment !== undefined &&
+                            (lengthMm as number) > segment.length_mm)
+                    ) {
+                        locationModal.value.operationLoading = false;
+                        return;
+                    }
+                    items.push({ segment_id: id, length_mm: lengthMm as number });
+                }
+                data.items = items;
                 data.location_id = Number(locationId);
                 break;
+            }
             case 'transfer':
                 if (
                     !operationForm.value.to_location_id ||
@@ -936,6 +984,7 @@ const closeProductDetails = (): void => {
                 v-for="rack in racks"
                 :key="rack.id"
                 class="flex min-w-0 flex-col rounded-2xl border bg-card p-3 shadow-sm transition hover:shadow-md sm:p-5"
+                :class="{ 'opacity-60': rack.is_archived }"
             >
                 <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
@@ -947,6 +996,12 @@ const closeProductDetails = (): void => {
                         >
                             {{ rack.code }}
                         </p>
+                        <span
+                            v-if="rack.is_archived"
+                            class="mt-1.5 inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground"
+                        >
+                            В архиве
+                        </span>
                         <Link
                             v-if="
                                 rack.warehouse_id !== null &&
@@ -969,6 +1024,18 @@ const closeProductDetails = (): void => {
                     </div>
 
                     <div class="flex shrink-0 gap-1">
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            class="size-9 text-muted-foreground hover:text-foreground"
+                            :title="rack.is_archived ? 'Восстановить из архива' : 'В архив'"
+                            :aria-label="rack.is_archived ? 'Восстановить стеллаж из архива' : 'Архивировать стеллаж'"
+                            @click="rack.is_archived ? unarchiveRack(rack) : archiveRack(rack)"
+                        >
+                            <ArchiveRestore v-if="rack.is_archived" :size="16" />
+                            <Archive v-else :size="16" />
+                        </Button>
+
                         <Button
                             variant="ghost"
                             size="icon"
@@ -1366,6 +1433,17 @@ const closeProductDetails = (): void => {
                                 <span class="flex-1 text-sm font-medium tabular-nums">
                                     {{ formatMm(segment.length_mm) }} мм
                                 </span>
+                                <input
+                                    v-if="locationModal.operation === 'write_off'"
+                                    v-model="writeOffLengths[segment.id]"
+                                    type="number"
+                                    min="0.001"
+                                    step="0.001"
+                                    :disabled="segment.status === 'reserved'"
+                                    :placeholder="String(segment.length_mm)"
+                                    :title="`Длина для списания, мм. Пусто — списать целиком (${formatMm(segment.length_mm)} мм)`"
+                                    class="w-24 rounded-lg border border-input bg-background px-2 py-1 text-xs tabular-nums outline-none focus-visible:border-ring"
+                                />
                                 <span
                                     class="rounded-md px-1.5 py-0.5 text-[10px] font-semibold"
                                     :class="
@@ -1384,7 +1462,13 @@ const closeProductDetails = (): void => {
                         </div>
 
                         <p class="text-xs text-muted-foreground">
-                            Выбрано: {{ selectedSegmentIds.length }} отрезков
+                            <template v-if="locationModal.operation === 'write_off'">
+                                Укажите длину списания для каждого отрезка
+                                (пусто — целиком). Можно списать часть куска.
+                            </template>
+                            <template v-else>
+                                Выбрано: {{ selectedSegmentIds.length }} отрезков
+                            </template>
                         </p>
                     </div>
 

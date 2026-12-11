@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\OneCSaleDoc;
 use App\Models\Product;
+use App\Services\Admin\StockMovementService;
 use App\Services\OneC\OneCClient;
 use App\Services\OrderStockService;
 use Illuminate\Console\Command;
@@ -44,7 +45,7 @@ class OneCImportSales extends Command
 
     protected $description = 'Импорт продаж и выпуска продукции из 1С, списание остатков на сайте';
 
-    public function handle(OneCClient $client, OrderStockService $stockService): int
+    public function handle(OneCClient $client, OrderStockService $stockService, StockMovementService $stockMovements): int
     {
         ini_set('memory_limit', '1G');
 
@@ -79,6 +80,7 @@ class OneCImportSales extends Command
             'lines_unmatched' => 0,
             'lines_length_mode' => 0,
             'lines_restored' => 0,
+            'lines_picked' => 0,
         ];
 
         $dryRun = (bool) $this->option('dry-run');
@@ -92,7 +94,7 @@ class OneCImportSales extends Command
             $this->newLine();
             $this->info("=== {$source['label']} ({$source['entity']}) ===");
 
-            if (! $this->processSource($client, $stockService, $type, $source, $stats, $dryRun)) {
+            if (! $this->processSource($client, $stockService, $stockMovements, $type, $source, $stats, $dryRun)) {
                 $failed = true;
             }
         }
@@ -108,7 +110,7 @@ class OneCImportSales extends Command
     /**
      * Источники документов расхода: тип => настройки.
      *
-     * @return array<string, array{label: string, entity: string, items_entity: string, orderby: string, doc_fields: array<string, string>, item_fields: array<string, string>, comment_prefix: string}>
+     * @return array<string, array{label: string, entity: string, items_entity: string, orderby: string, doc_fields: array<string, string>, item_fields: array<string, string>, comment_prefix: string, pick_comment_prefix: string}>
      */
     private function sources(): array
     {
@@ -121,6 +123,7 @@ class OneCImportSales extends Command
                 'doc_fields' => (array) config('onec.sales_fields', []),
                 'item_fields' => (array) config('onec.sales_item_fields', []),
                 'comment_prefix' => 'Продажа 1С',
+                'pick_comment_prefix' => 'Автокомплектация продажи 1С',
             ],
         ];
 
@@ -133,6 +136,7 @@ class OneCImportSales extends Command
                 'doc_fields' => (array) config('onec.sales_fields', []),
                 'item_fields' => (array) config('onec.sales_item_fields', []),
                 'comment_prefix' => 'Выпуск продукции 1С',
+                'pick_comment_prefix' => 'Автокомплектация выпуска 1С',
             ];
         }
 
@@ -142,12 +146,13 @@ class OneCImportSales extends Command
     /**
      * Полный цикл по одному источнику: документы → ТЧ → списание.
      *
-     * @param  array{label: string, entity: string, items_entity: string, orderby: string, doc_fields: array<string, string>, item_fields: array<string, string>, comment_prefix: string}  $source
+     * @param  array{label: string, entity: string, items_entity: string, orderby: string, doc_fields: array<string, string>, item_fields: array<string, string>, comment_prefix: string, pick_comment_prefix: string}  $source
      * @param  array<string, int>  $stats
      */
     private function processSource(
         OneCClient $client,
         OrderStockService $stockService,
+        StockMovementService $stockMovements,
         string $type,
         array $source,
         array &$stats,
@@ -434,7 +439,9 @@ class OneCImportSales extends Command
                 $quantityField,
                 $meta['number'],
                 $source['comment_prefix'],
+                $source['pick_comment_prefix'],
                 $stockService,
+                $stockMovements,
                 $dryRun,
                 $stats,
             );
@@ -504,12 +511,15 @@ class OneCImportSales extends Command
         string $quantityField,
         ?string $docNumber,
         string $commentPrefix,
+        string $pickCommentPrefix,
         OrderStockService $stockService,
+        StockMovementService $stockMovements,
         bool $dryRun,
         array &$stats,
     ): array {
         $docStats = ['deducted' => 0, 'unmatched' => 0, 'length_mode' => 0, 'items' => []];
         $comment = $commentPrefix.($docNumber !== null ? ' №'.$docNumber : '');
+        $pickComment = $pickCommentPrefix.($docNumber !== null ? ' №'.$docNumber : '');
 
         foreach ($items as $line) {
             $stats['lines_total']++;
@@ -559,8 +569,32 @@ class OneCImportSales extends Command
                 continue;
             }
 
+            $pickedQty = '0';
+            $pickedCells = [];
+            $deductedWarehouses = [];
+
             if (! $dryRun) {
-                $stockService->deductExternalSale($product, (string) $quantity, $comment);
+                // Списание по приоритету складов: сначала остатки
+                // приоритетных складов, остаток — на основной (может в минус).
+                $deductedWarehouses = $stockService->deductExternalSale($product, (string) $quantity, $comment);
+
+                // Авто-комплектация по каждому складу, с которого списался
+                // товар; неукомплектованный остаток менеджер добирает вручную.
+                foreach ($deductedWarehouses as $warehouseId => $warehouseQty) {
+                    $pickResult = $stockMovements->autoPickFromWarehouse(
+                        $product->id,
+                        (int) $warehouseId,
+                        (string) $warehouseQty,
+                        $pickComment,
+                        null,
+                    );
+                    $pickedQty = bcadd($pickedQty, $pickResult['total'], 3);
+                    $pickedCells = array_merge($pickedCells, $pickResult['cells']);
+                }
+            }
+
+            if (bccomp($pickedQty, '0', 3) > 0) {
+                $stats['lines_picked']++;
             }
 
             $stats['lines_deducted']++;
@@ -569,6 +603,18 @@ class OneCImportSales extends Command
                 'name' => $product->name,
                 'product_id' => $product->id,
                 'quantity' => $quantity,
+                'warehouses' => array_map(
+                    fn (string $qty): float => (float) $qty,
+                    $deductedWarehouses,
+                ),
+                'picked_qty' => (float) $pickedQty,
+                'picked_cells' => array_map(
+                    fn (array $cell): array => [
+                        'location_id' => $cell['location_id'],
+                        'quantity' => (float) $cell['quantity'],
+                    ],
+                    $pickedCells,
+                ),
                 'result' => 'deducted',
             ];
         }
@@ -636,6 +682,7 @@ class OneCImportSales extends Command
         $this->line("  Повторно проведено:     {$stats['docs_reposted']}");
         $this->line("  Строк товаров:           {$stats['lines_total']}");
         $this->line("  Списано позиций:         {$stats['lines_deducted']}");
+        $this->line("  Автокомплект с ячеек:   {$stats['lines_picked']}");
         $this->line("  Возвращено позиций:      {$stats['lines_restored']}");
         $this->line("  Не найдено на сайте:     {$stats['lines_unmatched']}");
         $this->line("  Пропущено (длина):       {$stats['lines_length_mode']}");

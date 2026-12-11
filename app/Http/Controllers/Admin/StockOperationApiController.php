@@ -306,8 +306,9 @@ class StockOperationApiController extends Controller
             ],
             'write_off' => [
                 'location_id' => ['required', 'integer', 'exists:locations,id'],
-                'segment_ids' => ['required', 'array', 'min:1'],
-                'segment_ids.*' => ['required', 'integer'],
+                'items' => ['required', 'array', 'min:1'],
+                'items.*.segment_id' => ['required', 'integer'],
+                'items.*.length_mm' => ['required', 'numeric', 'gt:0'],
             ],
             'transfer' => [
                 'from_location_id' => ['required', 'integer', 'exists:locations,id'],
@@ -357,7 +358,7 @@ class StockOperationApiController extends Controller
             'write_off' => $this->writeOffCellSegments(
                 $productId,
                 (int) $validated['location_id'],
-                $validated['segment_ids'],
+                $validated['items'],
                 $comment,
                 $userId,
             ),
@@ -409,20 +410,35 @@ class StockOperationApiController extends Controller
     }
 
     /**
-     * @param  list<int|string>  $segmentIds
+     * @param  list<array{segment_id: int|string, length_mm: mixed}>  $items
      */
     private function writeOffCellSegments(
         int $productId,
         int $locationId,
-        array $segmentIds,
+        array $items,
         ?string $comment,
         ?int $userId,
     ): void {
-        $this->assertSegmentsInLocation($productId, $locationId, $segmentIds);
+        $segmentIds = array_values(array_unique(array_map(
+            fn (array $item): int => (int) $item['segment_id'],
+            $items,
+        )));
 
-        $this->productSegmentService->writeOffSegments(
+        $found = ProductSegment::query()
+            ->where('product_id', $productId)
+            ->where('location_id', $locationId)
+            ->whereIn('id', $segmentIds)
+            ->count();
+
+        if ($found !== count($segmentIds)) {
+            throw ValidationException::withMessages([
+                'items' => 'Часть выбранных отрезков отсутствует в этой ячейке.',
+            ]);
+        }
+
+        $this->productSegmentService->writeOffSegmentParts(
             $productId,
-            array_values(array_unique(array_map('intval', $segmentIds))),
+            $items,
             $comment,
             $userId,
         );

@@ -469,7 +469,9 @@ class StockBalanceController extends Controller
         });
 
         $warehouseLocations = Location::query()
-            ->whereHas('rack', fn ($query) => $query->where('warehouse_id', $warehouseId))
+            ->whereHas('rack', fn ($query) => $query
+                ->where('warehouse_id', $warehouseId)
+                ->whereNull('archived_at'))
             ->with('rack:id,code')
             ->orderBy('number')
             ->get(['id', 'rack_id', 'number'])

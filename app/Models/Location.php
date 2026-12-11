@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -27,6 +28,18 @@ class Location extends Model
         return Attribute::get(
             fn (): string => "{$this->rack->code}-{$this->number}",
         );
+    }
+
+    /**
+     * Ячейки, доступные для новых операций: без ячеек
+     * архивных стеллажей.
+     */
+    public function scopeSelectable(Builder $query): Builder
+    {
+        return $query->where(function (Builder $q): void {
+            $q->whereHas('rack', fn (Builder $rack) => $rack->whereNull('archived_at'))
+                ->orWhereNull('rack_id');
+        });
     }
 
     public function rack(): BelongsTo

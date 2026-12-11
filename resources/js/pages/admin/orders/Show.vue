@@ -87,7 +87,13 @@ const props = defineProps<{
                 balance: number
                 picked: number
                 ordered: number
-                cells: Array<{ id: number; code: string; quantity: number }>
+                cells: Array<{
+                    id: number
+                    code: string
+                    quantity: number
+                    warehouse_id: number
+                    warehouse: string | null
+                }>
             }
         >
     } | null
@@ -757,7 +763,9 @@ const itemsCount = computed(() => props.order.items.reduce((sum, i) => sum + i.q
                                     :key="cell.id"
                                     class="flex items-center justify-between gap-3 rounded-lg bg-muted/50 px-3 py-2 text-sm"
                                 >
-                                    <span class="font-medium">{{ cell.code }}</span>
+                                    <span class="font-medium">
+                                        {{ cell.warehouse ? cell.warehouse + ' · ' : '' }}{{ cell.code }}
+                                    </span>
                                     <span class="text-xs text-muted-foreground tabular-nums">
                                         доступно {{ cell.quantity }}
                                     </span>

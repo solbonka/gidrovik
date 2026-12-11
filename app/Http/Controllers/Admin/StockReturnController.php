@@ -25,6 +25,7 @@ class StockReturnController extends Controller
             ->get(['id', 'name']);
 
         $locations = Location::query()
+            ->selectable()
             ->with('rack:id,code')
             ->orderBy('rack_id')
             ->orderBy('number')

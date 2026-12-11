@@ -23,6 +23,7 @@ class StockWriteOffController extends Controller
         return Inertia::render('admin/stock/WriteOff', [
             'categories' => $categories,
             'locations' => Location::query()
+                ->selectable()
                 ->with('rack:id,code,name')
                 ->orderBy('rack_id')
                 ->orderBy('number')

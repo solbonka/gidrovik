@@ -586,6 +586,304 @@ class StockMovementService
     }
 
     /**
+     * Комплектация продажи: списывает товар с ячейки. Если ячейка
+     * принадлежит складу, с баланса которого товар не списывался
+     * (или списан не полностью), компенсирует балансы: уменьшает
+     * warehouse_stock склада-источника и гасит долг по складам,
+     * с которых было списание, в порядке их приоритета.
+     *
+     * @param  array<int, numeric-string|int|float>  $deductedByWarehouse
+     *                                                                     сколько списано с баланса каждого склада (warehouse_id => qty)
+     * @param  array<int, numeric-string|int|float>  $pickedByWarehouse
+     *                                                                   сколько уже укомплектовано с ячеек каждого склада
+     * @param  array<int, int>  $warehousePriority
+     *                                              приоритетные склады продаж в порядке списания
+     * @param  array<int, numeric-string>|null  $creditedByWarehouse
+     *                                                                out: компенсационные начисления по складам за этот подбор
+     */
+    public function pickForSale(
+        int $productId,
+        int $locationId,
+        string|int|float $quantity,
+        ?string $comment,
+        ?int $userId,
+        array $deductedByWarehouse = [],
+        array $pickedByWarehouse = [],
+        array $warehousePriority = [],
+        ?array &$creditedByWarehouse = null,
+    ): StockMovement {
+        $this->assertQuantityStockMode($productId);
+
+        return DB::transaction(function () use (
+            $productId,
+            $locationId,
+            $quantity,
+            $comment,
+            $userId,
+            $deductedByWarehouse,
+            $pickedByWarehouse,
+            $warehousePriority,
+            &$creditedByWarehouse,
+        ): StockMovement {
+            $product = Product::query()
+                ->whereKey($productId)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $quantity = $this->normalizeQuantity($quantity, $product->unit);
+
+            $location = Location::query()
+                ->whereKey($locationId)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $sourceWarehouseId = $this->warehouseIdOf($location);
+
+            $stock = DB::table('product_location')
+                ->where('product_id', $product->id)
+                ->where('location_id', $location->id)
+                ->lockForUpdate()
+                ->first();
+
+            $currentQuantity = (string) ($stock->quantity ?? '0');
+
+            if (bccomp($currentQuantity, $quantity, 3) < 0) {
+                throw ValidationException::withMessages([
+                    'quantity' => 'Недостаточно товара в выбранной ячейке.',
+                ]);
+            }
+
+            DB::table('product_location')
+                ->where('product_id', $product->id)
+                ->where('location_id', $location->id)
+                ->decrement('quantity', $quantity, [
+                    'updated_at' => now(),
+                ]);
+
+            // Часть товара, не покрытая списанием с баланса этого склада:
+            // физически ушло с чужого склада — уменьшаем его баланс и
+            // гасим долг по складам списания в порядке приоритета.
+            $credited = [];
+
+            if ($sourceWarehouseId !== null) {
+                $deducted = (string) ($deductedByWarehouse[$sourceWarehouseId] ?? '0');
+                $picked = (string) ($pickedByWarehouse[$sourceWarehouseId] ?? '0');
+                $unfulfilled = bcsub($deducted, $picked, 3);
+
+                if (bccomp($unfulfilled, '0', 3) < 0) {
+                    $unfulfilled = '0';
+                }
+
+                $silent = bccomp($unfulfilled, $quantity, 3) >= 0 ? $quantity : $unfulfilled;
+                $excess = bcsub($quantity, $silent, 3);
+
+                if (bccomp($excess, '0', 3) > 0) {
+                    $this->adjustWarehouseStock($product->id, $sourceWarehouseId, '-'.$excess);
+
+                    $creditLeft = $excess;
+
+                    // Гасим неукомплектованные долги по складам в порядке приоритета
+                    foreach ($warehousePriority as $warehouseId) {
+                        if (bccomp($creditLeft, '0', 3) <= 0) {
+                            break;
+                        }
+
+                        $d = (string) ($deductedByWarehouse[$warehouseId] ?? '0');
+                        $p = (string) ($pickedByWarehouse[$warehouseId] ?? '0');
+                        $c = (string) ($credited[$warehouseId] ?? '0');
+                        $unf = bcsub(bcsub($d, $p, 3), $c, 3);
+
+                        if (bccomp($unf, '0', 3) <= 0) {
+                            continue;
+                        }
+
+                        $give = bccomp($unf, $creditLeft, 3) >= 0 ? $creditLeft : $unf;
+                        $this->adjustWarehouseStock($product->id, (int) $warehouseId, $give);
+                        $credited[$warehouseId] = bcadd($c, $give, 3);
+                        $creditLeft = bcsub($creditLeft, $give, 3);
+                    }
+
+                    // Долгов не осталось — остаток относится на основной склад продаж
+                    if (bccomp($creditLeft, '0', 3) > 0) {
+                        $primaryId = $warehousePriority === [] ? null : (int) end($warehousePriority);
+
+                        if ($primaryId !== null) {
+                            $this->adjustWarehouseStock($product->id, $primaryId, $creditLeft);
+                            $credited[$primaryId] = bcadd(
+                                (string) ($credited[$primaryId] ?? '0'),
+                                $creditLeft,
+                                3,
+                            );
+                        }
+                    }
+                }
+            }
+
+            $creditedByWarehouse = $credited === [] ? null : $credited;
+
+            return StockMovement::query()->create([
+                'product_id' => $product->id,
+                'from_location_id' => $location->id,
+                'to_location_id' => null,
+                'warehouse_id' => $sourceWarehouseId,
+                'quantity' => $quantity,
+                'type' => StockMovementType::PICK,
+                'comment' => $comment,
+                'user_id' => $userId,
+            ]);
+        }, attempts: 3);
+    }
+
+    /**
+     * Авто-комплектация: списывает quantity с ячеек склада ($warehouseId)
+     * в порядке обхода (код стеллажа → номер ячейки), пока не наберёт
+     * нужное количество или не кончатся остатки.
+     *
+     * Ячейка не может уйти в минус — при недостатке возвращается
+     * фактически списанное количество (остаток остаётся на ручную
+     * комплектацию, в т.ч. с других складов).
+     *
+     * @return array{total: string, cells: array<int, array{location_id: int, quantity: string}>}
+     *                                                                                            фактически списанное количество и разбивка по ячейкам
+     */
+    public function autoPickFromWarehouse(
+        int $productId,
+        int $warehouseId,
+        string|int|float $quantity,
+        ?string $comment,
+        ?int $userId,
+    ): array {
+        $product = Product::query()->whereKey($productId)->first();
+
+        if (! $product instanceof Product || $product->usesLengthStock()) {
+            return ['total' => '0', 'cells' => []];
+        }
+
+        $remaining = $this->normalizeQuantity($quantity, $product->unit);
+        $picked = '0';
+        $cellsPicked = [];
+
+        if (bccomp($remaining, '0', 3) <= 0) {
+            return ['total' => $picked, 'cells' => $cellsPicked];
+        }
+
+        $cells = DB::table('product_location as pl')
+            ->join('locations', 'pl.location_id', '=', 'locations.id')
+            ->join('racks', 'locations.rack_id', '=', 'racks.id')
+            ->where('pl.product_id', $product->id)
+            ->where('racks.warehouse_id', $warehouseId)
+            ->whereNull('racks.archived_at')
+            ->where('pl.quantity', '>', 0)
+            ->orderBy('racks.code')
+            ->orderBy('locations.number')
+            ->get(['pl.location_id', 'pl.quantity']);
+
+        foreach ($cells as $cell) {
+            if (bccomp($remaining, '0', 3) <= 0) {
+                break;
+            }
+
+            $cellQty = (string) $cell->quantity;
+            $take = bccomp($cellQty, $remaining, 3) >= 0 ? $remaining : $cellQty;
+
+            try {
+                $this->pickFromLocation(
+                    $product->id,
+                    (int) $cell->location_id,
+                    $take,
+                    $comment,
+                    $userId,
+                );
+            } catch (ValidationException) {
+                // Ячейку успели разобрать параллельно — пробуем следующую
+                continue;
+            }
+
+            $remaining = bcsub($remaining, $take, 3);
+            $picked = bcadd($picked, $take, 3);
+            $cellsPicked[] = ['location_id' => (int) $cell->location_id, 'quantity' => $take];
+        }
+
+        return ['total' => $picked, 'cells' => $cellsPicked];
+    }
+
+    /**
+     * Возврат ранее списанного с ячейки товара (сторно комплектации).
+     * В отличие от returnStock НЕ трогает warehouse_stock — баланс
+     * склада возвращается отдельно через warehouseMovement.
+     */
+    public function returnToLocation(
+        int $productId,
+        int $locationId,
+        string|int|float $quantity,
+        ?string $comment,
+        ?int $userId,
+    ): StockMovement {
+        return DB::transaction(function () use (
+            $productId,
+            $locationId,
+            $quantity,
+            $comment,
+            $userId,
+        ): StockMovement {
+            $product = Product::query()
+                ->whereKey($productId)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $quantity = $this->normalizeQuantity($quantity, $product->unit);
+
+            $location = Location::query()
+                ->whereKey($locationId)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            $stock = DB::table('product_location')
+                ->where('product_id', $product->id)
+                ->where('location_id', $location->id)
+                ->lockForUpdate()
+                ->first();
+
+            $currentQuantity = (string) ($stock->quantity ?? '0');
+
+            $this->assertMaximumQuantity(
+                bcadd($currentQuantity, $quantity, 3),
+                'quantity',
+            );
+
+            $now = now();
+
+            if ($stock === null) {
+                DB::table('product_location')->insert([
+                    'product_id' => $product->id,
+                    'location_id' => $location->id,
+                    'quantity' => $quantity,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ]);
+            } else {
+                DB::table('product_location')
+                    ->where('product_id', $product->id)
+                    ->where('location_id', $location->id)
+                    ->increment('quantity', $quantity, [
+                        'updated_at' => $now,
+                    ]);
+            }
+
+            return StockMovement::query()->create([
+                'product_id' => $product->id,
+                'from_location_id' => null,
+                'to_location_id' => $location->id,
+                'warehouse_id' => $this->warehouseIdOf($location),
+                'quantity' => $quantity,
+                'type' => StockMovementType::RETURN,
+                'comment' => $comment,
+                'user_id' => $userId,
+            ]);
+        }, attempts: 3);
+    }
+
+    /**
      * Движение по балансу склада (warehouse_stock) без привязки к ячейке —
      * продажи/возвраты. signedQuantity со знаком: '-' списывает,
      * '+' возвращает. Баланс может уходить в минус.

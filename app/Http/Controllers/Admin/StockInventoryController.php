@@ -7,10 +7,10 @@ use App\Http\Requests\Admin\StoreStockInventoryRequest;
 use App\Models\Category;
 use App\Models\Location;
 use App\Services\Admin\StockMovementService;
-use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Validator;
 use Inertia\Inertia;
 use Inertia\Response;
 
@@ -28,6 +28,7 @@ class StockInventoryController extends Controller
             ->get(['id', 'name']);
 
         $locations = Location::query()
+            ->selectable()
             ->with('rack:id,code,name')
             ->orderBy('rack_id')
             ->orderBy('number')
@@ -52,7 +53,7 @@ class StockInventoryController extends Controller
 
     public function current(Request $request): RedirectResponse
     {
-        $validator = \Illuminate\Support\Facades\Validator::make($request->all(), [
+        $validator = Validator::make($request->all(), [
             'product_id' => ['required', 'integer', 'exists:products,id'],
             'location_id' => ['required', 'integer', 'exists:locations,id'],
         ]);

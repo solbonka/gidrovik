@@ -20,6 +20,9 @@ interface PickCell {
     id: number;
     code: string;
     quantity: number;
+    warehouse_id?: number;
+    warehouse?: string | null;
+    is_sale_warehouse?: boolean;
 }
 
 interface SaleItem {
@@ -240,6 +243,19 @@ function submitPick(docId: number, itemIndex: number): void {
         item_index: itemIndex,
         location_id: locationId,
         quantity,
+    }, {
+        preserveScroll: true,
+        onFinish: () => {
+            pickLoading.value = false;
+        },
+    });
+}
+
+function markPicked(docId: number, itemIndex: number): void {
+    pickLoading.value = true;
+
+    router.post(`/admin/onec/sales/${docId}/mark-picked`, {
+        item_index: itemIndex,
     }, {
         preserveScroll: true,
         onFinish: () => {
@@ -494,18 +510,31 @@ const totalDocs = computed(() => groups.value.reduce((sum, g) => sum + g.docs_co
                                                                             >
                                                                                 {{ pickOpenKey === pickKey(doc.id, i) ? 'Скрыть' : 'Укомплектовать' }}
                                                                             </Button>
-                                                                        </td>
-                                                                        <td class="py-1 text-[11px] text-muted-foreground">
-                                                                            <template v-if="item.result === 'deducted' && itemPicked(item) > 0">
+                                                                            <Button
+                                                                                v-if="item.result === 'deducted' && itemRemaining(item) > 0"
+                                                                                type="button"
+                                                                                size="sm"
+                                                                                variant="ghost"
+                                                                                class="ml-1 h-6 px-2 text-xs text-muted-foreground"
+                                                                                title="Товар уже списан отдельно и отдан клиенту — не списывать с ячеек"
+                                                                                :disabled="pickLoading"
+                                                                                @click="markPicked(doc.id, i)"
+                                                                            >
+                                                                                Уже укомплектовано
+                                                                            </Button>
+                                                                            <span
+                                                                                v-if="item.result === 'deducted' && itemPicked(item) > 0"
+                                                                                class="ml-2 text-[11px] text-muted-foreground"
+                                                                            >
                                                                                 Укомпл.: {{ fmt(itemPicked(item)) }} / {{ fmt(item.quantity) }}
-                                                                            </template>
+                                                                            </span>
                                                                         </td>
                                                                     </tr>
                                                                     <tr
                                                                         v-if="item.result === 'length_mode' && consumeOpenKey === consumeKey(doc.id, i)"
                                                                         class="border-b border-border/40"
                                                                     >
-                                                                        <td colspan="4" class="py-1.5 pl-2">
+                                                                        <td colspan="3" class="py-1.5 pl-2">
                                                                             <div class="flex flex-wrap items-end gap-2 rounded-md border border-sky-200 bg-sky-50/60 px-2 py-2 dark:border-sky-900/50 dark:bg-sky-950/30">
                                                                                 <label class="flex flex-col gap-0.5 text-[11px] text-muted-foreground">
                                                                                     Отрезок
@@ -560,7 +589,7 @@ const totalDocs = computed(() => groups.value.reduce((sum, g) => sum + g.docs_co
                                                                         v-if="item.result === 'deducted' && pickOpenKey === pickKey(doc.id, i)"
                                                                         class="border-b border-border/40"
                                                                     >
-                                                                        <td colspan="4" class="py-1.5 pl-2">
+                                                                        <td colspan="3" class="py-1.5 pl-2">
                                                                             <div class="flex flex-wrap items-end gap-2 rounded-md border border-emerald-200 bg-emerald-50/60 px-2 py-2 dark:border-emerald-900/50 dark:bg-emerald-950/30">
                                                                                 <label class="flex flex-col gap-0.5 text-[11px] text-muted-foreground">
                                                                                     Ячейка
@@ -574,7 +603,7 @@ const totalDocs = computed(() => groups.value.reduce((sum, g) => sum + g.docs_co
                                                                                             :key="cell.id"
                                                                                             :value="String(cell.id)"
                                                                                         >
-                                                                                            {{ cell.code }} — {{ fmt(cell.quantity) }}
+                                                                                            {{ cell.code }}<template v-if="cell.warehouse"> ({{ cell.warehouse }})</template> — {{ fmt(cell.quantity) }}
                                                                                         </option>
                                                                                     </select>
                                                                                 </label>
@@ -599,13 +628,13 @@ const totalDocs = computed(() => groups.value.reduce((sum, g) => sum + g.docs_co
                                                                                 <span
                                                                                     v-if="(item.pick_cells ?? []).length === 0"
                                                                                     class="text-[11px] text-amber-600 dark:text-amber-400"
-                                                                                >Нет товара на ячейках продающего склада</span>
+                                                                                >Нет товара на ячейках складов</span>
                                                                             </div>
                                                                         </td>
                                                                     </tr>
                                                                 </template>
                                                                 <tr v-if="!(doc.stats?.items ?? []).length">
-                                                                    <td colspan="4" class="py-1.5 text-muted-foreground">
+                                                                    <td colspan="3" class="py-1.5 text-muted-foreground">
                                                                         Состав документа не сохранён (импортирован до обновления)
                                                                     </td>
                                                                 </tr>

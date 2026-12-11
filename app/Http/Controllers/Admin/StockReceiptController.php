@@ -23,6 +23,7 @@ class StockReceiptController extends Controller
             ->get(['id', 'name']);
 
         $locations = Location::query()
+            ->selectable()
             ->with('rack:id,code,name')
             ->orderBy('rack_id')
             ->orderBy('number')
